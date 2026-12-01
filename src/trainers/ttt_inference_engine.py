@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from transformers import PreTrainedTokenizer
 
 from ..data.benchmarks import BenchmarkItem
-from ..data.paradigm_a_datamodule import format_compiled_support_batch
+from ..data.paradigm_a_datamodule import format_paradigm_a_support_batch
 from ..models.model_wrapper import MetaMoLEModel
 from ..models.regularizers import (
     compute_dynamic_orthogonality_loss,
@@ -34,6 +34,12 @@ class TTTInferenceEngine:
         gamma_kl: float = 0.1,
         gamma_ortho: float = 0.05,
         grad_clip: float = 1.0,
+        support_mode: str = "chunked_clm",
+        chunk_size: int = 256,
+        chunk_stride: int = 192,
+        max_chunks: int = 32,
+        inner_chunk_batch_size: int = 2,
+        use_memory_eta_floor: bool = False,
         device: Optional[torch.device] = None,
     ):
         self.model = model
@@ -42,6 +48,12 @@ class TTTInferenceEngine:
         self.gamma_kl = gamma_kl
         self.gamma_ortho = gamma_ortho
         self.grad_clip = grad_clip
+        self.support_mode = support_mode
+        self.chunk_size = chunk_size
+        self.chunk_stride = chunk_stride
+        self.max_chunks = max_chunks
+        self.inner_chunk_batch_size = max(1, int(inner_chunk_batch_size))
+        self.use_memory_eta_floor = use_memory_eta_floor
         self.ad_hoc_eta: Optional[float] = None
 
         if device is None:
@@ -58,12 +70,15 @@ class TTTInferenceEngine:
     ) -> Dict[str, torch.Tensor]:
         """Formats and tokenizes support examples, context premise, or zero-shot prompt prefix."""
         if context_premise:
-            # PARADIGM A: Self-supervised memory compilation of premise into scratchpad weights
-            # Compiles premise into subspace-aligned recall pairs matching Stage 2 training
-            compiled = format_compiled_support_batch(
+            # PARADIGM A: Self-supervised memory compilation of raw document/book into scratchpad weights
+            compiled = format_paradigm_a_support_batch(
                 premise=context_premise,
                 tokenizer=self.tokenizer,
+                support_mode=self.support_mode,
                 max_length=512,
+                chunk_size=self.chunk_size,
+                chunk_stride=self.chunk_stride,
+                max_chunks=self.max_chunks,
                 device=self.device,
             )
             compiled["is_memory"] = torch.tensor(1.0, device=self.device)
@@ -113,11 +128,28 @@ class TTTInferenceEngine:
         attention_mask = support_tensors["attention_mask"]
         labels = support_tensors["labels"]
 
-        # Step 0: Record reference routing distribution
+        if self.inner_steps <= 0:
+            return []
+
+        num_chunks = input_ids.shape[0]
+        chunk_bs = min(self.inner_chunk_batch_size, num_chunks)
+        chunk_slices = [
+            (start, min(start + chunk_bs, num_chunks))
+            for start in range(0, num_chunks, chunk_bs)
+        ]
+        num_mini_batches = len(chunk_slices)
+        total_inner_steps = max(self.inner_steps, num_mini_batches)
+
+        # Step 0: Record reference routing distribution per chunk mini-batch (constant VRAM)
+        ref_gates_cache: Dict[int, List[torch.Tensor]] = {}
         with torch.no_grad():
             self.model.reset_adapted_params()
-            ref_out = self.model(input_ids=input_ids, attention_mask=attention_mask)
-            ref_gates = [g.detach() for g in ref_out.router_gates_list]
+            for mb_idx, (c_start, c_end) in enumerate(chunk_slices):
+                ref_out = self.model(
+                    input_ids=input_ids[c_start:c_end],
+                    attention_mask=attention_mask[c_start:c_end],
+                )
+                ref_gates_cache[mb_idx] = [g.detach() for g in ref_out.router_gates_list]
 
         # Initialize adaptable parameters and Solution 3 momentum buffers
         current_phi: List[Dict[str, torch.Tensor]] = []
@@ -140,18 +172,25 @@ class TTTInferenceEngine:
 
         momentum_beta = 0.5
 
-        for step_t in range(self.inner_steps):
+        for step_t in range(total_inner_steps):
             self.model.set_adapted_params(current_phi)
 
-            if self.inner_steps > 1:
-                cos_decay = 0.35 + 0.65 * 0.5 * (1.0 + math.cos(math.pi * step_t / (self.inner_steps - 1)))
+            if total_inner_steps > 1:
+                cos_decay = 0.35 + 0.65 * 0.5 * (1.0 + math.cos(math.pi * step_t / (total_inner_steps - 1)))
             else:
                 cos_decay = 1.0
 
+            mb_idx = step_t % num_mini_batches
+            c_start, c_end = chunk_slices[mb_idx]
+            mb_input_ids = input_ids[c_start:c_end]
+            mb_mask = attention_mask[c_start:c_end]
+            mb_labels = labels[c_start:c_end]
+            ref_gates = ref_gates_cache[mb_idx]
+
             output = self.model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                labels=labels,
+                input_ids=mb_input_ids,
+                attention_mask=mb_mask,
+                labels=mb_labels,
             )
             loss_ce = output.loss
 
@@ -179,8 +218,8 @@ class TTTInferenceEngine:
                 if self.ad_hoc_eta is not None:
                     eta_val = torch.tensor(self.ad_hoc_eta * cos_decay, device=self.device)
                     active_etas.extend([eta_val, eta_val, eta_val, eta_val])
-                elif "is_memory" in support_tensors:
-                    # Use meta-learned step sizes with cosine decay for high-fidelity fast-weight storage
+                elif self.use_memory_eta_floor and "is_memory" in support_tensors:
+                    # Optional legacy floor for un-meta-trained or low-eta checkpoints
                     active_etas.extend([
                         torch.clamp(F.softplus(layer.raw_eta_gate).detach(), min=0.05) * cos_decay,
                         torch.clamp(F.softplus(layer.raw_eta_gate).detach(), min=0.05) * cos_decay,
@@ -264,16 +303,18 @@ class TTTInferenceEngine:
         generates continuation with adapted weights, and strictly resets model state.
         """
         try:
-            # 1. Adapt on support context
-            support_tensors = self._prepare_support_tensors(
-                few_shot_demos=few_shot_demos,
-                query_prompt=query_prompt,
-                context_premise=context_premise,
-            )
-            adapted_phi = self._adapt_parameters(support_tensors)
+            # 1. Adapt on support context (skipped when inner_steps <= 0)
+            if self.inner_steps > 0:
+                support_tensors = self._prepare_support_tensors(
+                    few_shot_demos=few_shot_demos,
+                    query_prompt=query_prompt,
+                    context_premise=context_premise,
+                )
+                adapted_phi = self._adapt_parameters(support_tensors)
 
-            # 2. Apply adapted parameters
-            self.model.set_adapted_params(adapted_phi)
+                # 2. Apply adapted parameters
+                if adapted_phi:
+                    self.model.set_adapted_params(adapted_phi)
 
             # 3. Format target prompt for generation
             # Zero context in prompt for memory retrieval; isolated question directly targets memory

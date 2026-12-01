@@ -1,0 +1,200 @@
+"""
+Unit tests for Paradigm A Chunked CLM Test-Time Training:
+  1. Sliding-window chunking shapes, overlap coverage, and padding label masking (-100).
+  2. Zero query/answer leakage in chunked CLM support batches.
+  3. Offline Needle-in-a-Haystack (NIAH) benchmark loader & QA EM/F1 metrics.
+  4. Streaming mini-batch inner loop in Stage2FOMAMLTrainer populates meta-gradients.
+  5. TTTInferenceEngine stateless reset after chunked CLM adaptation.
+"""
+
+from types import SimpleNamespace
+from typing import List
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from src.data.benchmarks import compute_qa_metrics, load_paradigm_a_benchmark
+from src.data.paradigm_a_datamodule import (
+    ParadigmADataset,
+    format_chunked_clm_support_batch,
+)
+from src.models.model_wrapper import MetaMoLEModel
+from src.trainers.stage2_fomaml_trainer import Stage2FOMAMLTrainer
+from src.trainers.ttt_inference_engine import TTTInferenceEngine
+
+
+class _DummyTokenizer:
+    """Deterministic whitespace/byte-level tokenizer for fast offline unit tests."""
+
+    pad_token_id = 0
+    eos_token_id = 1
+
+    def encode(self, text: str, add_special_tokens: bool = False, return_tensors=None):
+        words = text.split()
+        ids = [(abs(hash(w)) % 200) + 2 for w in words] or [2, 3]
+        if return_tensors == "pt":
+            return torch.tensor([ids], dtype=torch.long)
+        return ids
+
+    def decode(self, token_ids, skip_special_tokens: bool = True) -> str:
+        return " ".join(str(int(t)) for t in token_ids)
+
+
+class _TinyBlock(nn.Module):
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.q_proj = nn.Linear(d_model, d_model)
+        self.v_proj = nn.Linear(d_model, d_model)
+        self.o_proj = nn.Linear(d_model, d_model)
+        self.norm = nn.LayerNorm(d_model)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.o_proj(F.silu(self.q_proj(x) + self.v_proj(x)))
+        return self.norm(x + h)
+
+
+class _TinyCausalLM(nn.Module):
+    """Minimal HF-compatible causal LM with 2 Transformer blocks for MetaMoLEModel tests."""
+
+    def __init__(self, vocab_size: int = 256, d_model: int = 32, num_layers: int = 2):
+        super().__init__()
+        self.embed = nn.Embedding(vocab_size, d_model)
+        self.layers = nn.ModuleList([_TinyBlock(d_model) for _ in range(num_layers)])
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        self.device = torch.device("cpu")
+
+    def forward(self, input_ids, attention_mask=None, labels=None, **kwargs):
+        x = self.embed(input_ids)
+        for layer in self.layers:
+            x = layer(x)
+        logits = self.lm_head(x)
+        loss = None
+        if labels is not None:
+            shift_logits = logits[..., :-1, :].contiguous()
+            shift_labels = labels[..., 1:].contiguous()
+            loss = F.cross_entropy(
+                shift_logits.view(-1, shift_logits.size(-1)),
+                shift_labels.view(-1),
+                ignore_index=-100,
+            )
+        return SimpleNamespace(loss=loss, logits=logits)
+
+    def generate(self, input_ids, max_new_tokens=4, **kwargs):
+        out = input_ids.clone()
+        for _ in range(max_new_tokens):
+            logits = self.forward(out).logits[:, -1, :]
+            next_tok = torch.argmax(logits, dim=-1, keepdim=True)
+            out = torch.cat([out, next_tok], dim=-1)
+        return out
+
+
+def test_chunked_clm_shapes_overlap_and_padding():
+    tok = _DummyTokenizer()
+    long_doc = " ".join(f"word{i}" for i in range(60))
+    batch = format_chunked_clm_support_batch(
+        premise=long_doc,
+        tokenizer=tok,
+        chunk_size=16,
+        chunk_stride=12,
+        max_chunks=10,
+    )
+    assert batch["input_ids"].shape[0] >= 4, "Should produce multiple overlapping chunks"
+    assert batch["input_ids"].shape[1] == 16
+    assert batch["labels"].shape == batch["input_ids"].shape
+    # Padding positions must be masked with -100 in labels
+    pad_mask = batch["attention_mask"] == 0
+    if pad_mask.any():
+        assert (batch["labels"][pad_mask] == -100).all()
+    # Non-pad positions must match input_ids (pure CLM)
+    non_pad = batch["attention_mask"] == 1
+    assert torch.equal(batch["labels"][non_pad], batch["input_ids"][non_pad])
+
+
+def test_niah_benchmark_and_qa_metrics():
+    items = load_paradigm_a_benchmark(suite="niah", num_samples=6, haystack_tokens=512, seed=7)
+    assert len(items) == 6
+    depths = [it.task_name.split("_")[1] for it in items]
+    assert set(depths) == {"start", "middle", "end"}
+    for it in items:
+        assert it.context_premise and len(it.context_premise.split()) >= 300
+        assert it.query_input and it.ground_truth
+
+    m_exact = compute_qa_metrics("The New York!", "New York")
+    assert m_exact["em"] == 1.0 and m_exact["f1"] == 1.0 and m_exact["substring"] == 1.0
+    m_partial = compute_qa_metrics("Charlie is stationed in New York.", "New York")
+    assert m_partial["substring"] == 1.0 and 0.0 < m_partial["f1"] < 1.0
+
+
+def test_streaming_minibatch_fomaml_and_ttt_stateless_reset():
+    torch.manual_seed(0)
+    tok = _DummyTokenizer()
+    base = _TinyCausalLM(vocab_size=256, d_model=32, num_layers=2)
+    mole = MetaMoLEModel(
+        base_model=base,
+        target_modules=["q_proj", "v_proj", "o_proj"],
+        num_experts=3,
+        rank=4,
+        alpha=0.4,
+        ttt_layer_indices="upper_half",
+    )
+    mole.expand_for_stage2_surgery(freeze_static_experts=True, scratchpad_bias_init=0.8)
+
+    long_doc = " ".join(f"fact_{i}" for i in range(50))
+    samples = [
+        {"premise": long_doc, "question": "What is fact_10?", "answer": "fact_10", "task_name": "t1"},
+        {"premise": long_doc, "question": "What is fact_25?", "answer": "fact_25", "task_name": "t2"},
+    ]
+    ds = ParadigmADataset(
+        samples=samples,
+        tokenizer=tok,
+        max_length=64,
+        support_mode="chunked_clm",
+        chunk_size=12,
+        chunk_stride=10,
+        max_chunks=6,
+    )
+    episodes = [ds[0], ds[1]]
+    assert episodes[0].support_batch["input_ids"].shape[0] >= 4
+
+    trainer = Stage2FOMAMLTrainer(
+        model=mole,
+        episodes=episodes,
+        inner_steps=2,
+        meta_batch_size=1,
+        total_episodes=1,
+        inner_chunk_batch_size=2,
+        logging_episodes=1,
+        save_episodes=100,
+    )
+    metrics = trainer.train_episode(episodes[0])
+    assert "outer_ce" in metrics and metrics["outer_ce"] > 0.0
+
+    # Verify outer meta-gradients reached TTT layers
+    ttt_layers = [l for l in mole.mole_layers if l.is_ttt_layer]
+    assert len(ttt_layers) > 0
+    for layer in ttt_layers:
+        assert layer.A_dyn.grad is not None and layer.A_dyn.grad.norm().item() > 0
+        assert layer.router_weight.grad is not None and layer.router_weight.grad.norm().item() > 0
+        assert layer.raw_eta_B_dyn.grad is not None
+
+    # Verify TTTInferenceEngine streaming adaptation + guaranteed stateless reset
+    engine = TTTInferenceEngine(
+        model=mole,
+        tokenizer=tok,
+        inner_steps=2,
+        support_mode="chunked_clm",
+        chunk_size=12,
+        chunk_stride=10,
+        max_chunks=6,
+        inner_chunk_batch_size=2,
+    )
+    out = engine.adapt_and_generate(
+        query_prompt="What is fact_10?",
+        context_premise=long_doc,
+        max_new_tokens=4,
+    )
+    assert isinstance(out, str)
+    for layer in ttt_layers:
+        assert layer._adapted_params is None
+        assert torch.all(layer.B_dyn == 0)

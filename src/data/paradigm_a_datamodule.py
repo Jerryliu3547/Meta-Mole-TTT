@@ -1,11 +1,12 @@
 """
 DataModule and Episodic Loader for Paradigm A: Fast-Weight Scratchpad Memory.
 In Paradigm A:
-  - Support Set (S_m): The Context/Premise (e.g. reference document, private data, inventory).
-    Inner-loop TTT compiles facts into B_dyn using self-supervised recall pairs aligned
-    with the `<|im_start|>assistant` generation subspace.
-  - Query Set (Q_m): The Question asking about the premise WITHOUT the premise in the prompt!
-    Outer-loop FOMAML optimizes A_dyn, router gates, and Meta-SGD step sizes for associative recall.
+  - Support Set (S_m): Raw Context/Premise (e.g. book chapter, long document, multi-passage context).
+    In the default `chunked_clm` mode, inner-loop TTT compiles the raw text into `B_dyn` via
+    overlapping sliding-window Causal Language Modeling (next-token prediction) with zero regexes
+    and zero query-template leakage.
+  - Query Set (Q_m): An isolated Question asking about the premise WITHOUT the premise in the prompt.
+    Outer-loop FOMAML optimizes `A_dyn`, router gates, and Meta-SGD step sizes for associative recall.
 """
 
 from dataclasses import dataclass
@@ -181,25 +182,100 @@ def compile_premise_to_support_pairs(premise: str) -> List[Dict[str, str]]:
                 "a": f"{clause}.",
             })
 
-    # If premise defines an inventory price table, synthesize self-supervised price combinations
-    if len(price_items) >= 2:
-        item1, p1 = price_items[0]
-        item2, p2 = price_items[1]
-        item2_sing = item2[:-1] if item2.endswith("s") else item2
-        for qty1 in (5, 3):
-            total = qty1 * p1 + p2
-            pairs.append({
-                "q": (
-                    f"Leo bought {qty1} {item1} and 1 {item2_sing}. How much did he spend in total? "
-                    f"Calculate step by step and output the final total as #### <number>"
-                ),
-                "a": (
-                    f"{qty1} {item1} cost {qty1} * ${p1} = ${qty1 * p1}. "
-                    f"1 {item2_sing} costs ${p2}. Total = {qty1 * p1} + {p2} = {total}. #### {total}"
-                ),
-            })
-
     return pairs
+
+
+def format_chunked_clm_support_batch(
+    premise: str,
+    tokenizer: PreTrainedTokenizer,
+    chunk_size: int = 256,
+    chunk_stride: int = 192,
+    max_chunks: int = 32,
+    device: Optional[torch.device] = None,
+) -> Dict[str, torch.Tensor]:
+    """
+    Domain-agnostic sliding-window Causal Language Modeling (CLM) chunker for arbitrary
+    documents or books. Encodes raw premise text into overlapping token chunks with standard
+    next-token prediction labels (padding masked to -100) and zero query/template leakage.
+
+    Returns:
+        Dict with tensors of shape [N_chunks, L]:
+          - input_ids
+          - attention_mask
+          - labels
+    """
+    text = premise.strip()
+    token_ids = tokenizer.encode(text, add_special_tokens=False)
+    if len(token_ids) < 2:
+        eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
+        token_ids = token_ids + [eos_id] * (2 - len(token_ids))
+
+    eff_chunk_size = max(2, int(chunk_size))
+    eff_stride = max(1, min(int(chunk_stride), eff_chunk_size))
+
+    row_items: List[Dict[str, torch.Tensor]] = []
+    if len(token_ids) <= eff_chunk_size:
+        t = torch.tensor(token_ids, dtype=torch.long)
+        row_items.append({
+            "input_ids": t,
+            "attention_mask": torch.ones_like(t),
+            "labels": t.clone(),
+        })
+    else:
+        start = 0
+        while start < len(token_ids) and len(row_items) < max_chunks:
+            end = min(start + eff_chunk_size, len(token_ids))
+            window = token_ids[start:end]
+            if len(window) >= 2:
+                t = torch.tensor(window, dtype=torch.long)
+                row_items.append({
+                    "input_ids": t,
+                    "attention_mask": torch.ones_like(t),
+                    "labels": t.clone(),
+                })
+            if end >= len(token_ids):
+                break
+            start += eff_stride
+
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    collated = pad_collate_fn(row_items, pad_token_id=pad_id)
+
+    if device is not None:
+        collated = {k: v.to(device) for k, v in collated.items()}
+
+    return collated
+
+
+def format_paradigm_a_support_batch(
+    premise: str,
+    tokenizer: PreTrainedTokenizer,
+    support_mode: str = "chunked_clm",
+    max_length: int = 512,
+    chunk_size: int = 256,
+    chunk_stride: int = 192,
+    max_chunks: int = 32,
+    device: Optional[torch.device] = None,
+) -> Dict[str, torch.Tensor]:
+    """
+    Unified dispatcher for Paradigm A inner-loop support formatting.
+      - 'chunked_clm' (default): Domain-agnostic sliding-window CLM over raw document text.
+      - 'regex' (legacy): Template-based Q->A compilation for backwards-compatible ablations.
+    """
+    if support_mode == "regex":
+        return format_compiled_support_batch(
+            premise=premise,
+            tokenizer=tokenizer,
+            max_length=max_length,
+            device=device,
+        )
+    return format_chunked_clm_support_batch(
+        premise=premise,
+        tokenizer=tokenizer,
+        chunk_size=chunk_size,
+        chunk_stride=chunk_stride,
+        max_chunks=max_chunks,
+        device=device,
+    )
 
 
 def format_compiled_support_batch(
@@ -392,8 +468,9 @@ def generate_procedural_memory_episodes(num_episodes: int = 800, seed: int = 42)
 class ParadigmADataset(Dataset):
     """
     Episodic Dataset that prepares:
-      1. Support context: Subspace-aligned recall pairs compiled from the premise.
-      2. Query prompt: Isolated question with prompt tokens masked (-100).
+      1. Support context: Domain-agnostic chunked CLM windows from the raw premise/document
+         (or legacy regex-compiled recall pairs when support_mode='regex').
+      2. Query prompt: Isolated question with prompt tokens masked (-100) and ZERO premise text.
     """
 
     def __init__(
@@ -401,10 +478,18 @@ class ParadigmADataset(Dataset):
         samples: List[Dict[str, str]],
         tokenizer: PreTrainedTokenizer,
         max_length: int = 512,
+        support_mode: str = "chunked_clm",
+        chunk_size: int = 256,
+        chunk_stride: int = 192,
+        max_chunks: int = 16,
     ):
         self.samples = samples
         self.tokenizer = tokenizer
         self.max_length = max_length
+        self.support_mode = support_mode
+        self.chunk_size = chunk_size
+        self.chunk_stride = chunk_stride
+        self.max_chunks = max_chunks
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -416,11 +501,15 @@ class ParadigmADataset(Dataset):
         answer = item["answer"]
         task_name = item.get("task_name", f"task_{idx}")
 
-        # 1. Support batch: Self-supervised compiled recall pairs from premise
-        support_batch = format_compiled_support_batch(
+        # 1. Support batch: Chunked CLM over raw premise (default) or legacy regex pairs
+        support_batch = format_paradigm_a_support_batch(
             premise=premise,
             tokenizer=self.tokenizer,
+            support_mode=self.support_mode,
             max_length=self.max_length,
+            chunk_size=self.chunk_size,
+            chunk_stride=self.chunk_stride,
+            max_chunks=self.max_chunks,
         )
 
         # 2. Query batch: Isolated Question (WITHOUT premise in prompt)
@@ -452,52 +541,163 @@ class ParadigmADataset(Dataset):
         )
 
 
+_DISTRACTOR_PARAGRAPHS = [
+    "Maritime trade routes across the northern archipelago shifted seasonally as prevailing winds changed direction between spring and late autumn. Coastal guilds maintained detailed ledgers recording timber shipments, salt reserves, and lighthouse maintenance schedules.",
+    "Geological surveys of the highland plateau revealed alternating strata of basalt and limestone formed over millions of years of volcanic activity and marine sedimentation. Hydrologists noted that subterranean aquifers fed several valley springs year-round.",
+    "In botanical archives, early taxonomists classified alpine flora by petal symmetry, root depth, and tolerance to prolonged frost. Many specimens collected during nineteenth-century expeditions remain preserved in climate-controlled herbaria.",
+    "Municipal transit planners evaluated bridge load capacities, rail timetable synchronization, and peak-hour passenger throughput across metropolitan corridors. Automated signaling reduced headway variance during winter storms.",
+    "Astronomical observatories positioned at high altitudes benefit from reduced atmospheric water vapor, enabling clearer infrared spectroscopy of distant nebulae and protoplanetary disks.",
+    "Acoustic engineers designing concert halls balance early lateral reflections with controlled reverberation times using suspended wooden canopies and porous wall diffusers.",
+]
+
+
+def _load_hf_reading_qa_samples(
+    dataset_key: str,
+    max_samples: int,
+) -> List[Dict[str, str]]:
+    """Loads real reading-comprehension / multi-hop QA episodes from Hugging Face."""
+    from datasets import load_dataset
+
+    out: List[Dict[str, str]] = []
+    key = dataset_key.lower()
+
+    if key in ("hotpotqa", "hotpot_qa"):
+        raw = load_dataset("hotpotqa/hotpot_qa", "distractor", split="train")
+        for idx, row in enumerate(raw):
+            if len(out) >= max_samples:
+                break
+            titles = row.get("context", {}).get("title", [])
+            sents_list = row.get("context", {}).get("sentences", [])
+            paragraphs = []
+            for title, sents in zip(titles, sents_list):
+                paragraphs.append(f"{title}: " + " ".join(sents))
+            premise = "\n\n".join(paragraphs).strip()
+            question = (row.get("question") or "").strip()
+            answer = (row.get("answer") or "").strip()
+            if premise and question and answer:
+                out.append({
+                    "premise": premise,
+                    "question": question,
+                    "answer": answer,
+                    "task_name": f"hotpotqa_train_{idx}",
+                })
+    elif key == "squad":
+        raw = load_dataset("rajpurkar/squad", split="train")
+        for idx, row in enumerate(raw):
+            if len(out) >= max_samples:
+                break
+            premise = (row.get("context") or "").strip()
+            question = (row.get("question") or "").strip()
+            ans_texts = row.get("answers", {}).get("text", [])
+            answer = ans_texts[0].strip() if ans_texts else ""
+            if premise and question and answer:
+                out.append({
+                    "premise": premise,
+                    "question": question,
+                    "answer": answer,
+                    "task_name": f"squad_train_{idx}",
+                })
+    else:
+        raw = load_dataset(dataset_key, split="train")
+        factual_prefixes = ("what", "which", "who", "where", "when", "how much", "how many")
+        for idx, ex in enumerate(raw):
+            if len(out) >= max_samples:
+                break
+            premise = (ex.get("context") or ex.get("input") or "").strip()
+            question = (ex.get("question") or ex.get("instruction") or ex.get("prompt") or "").strip()
+            answer = (ex.get("answer") or ex.get("output") or ex.get("response") or "").strip()
+            if premise and question and answer and len(premise) >= 40:
+                if "context" in ex or question.lower().startswith(factual_prefixes):
+                    out.append({
+                        "premise": premise,
+                        "question": question,
+                        "answer": answer,
+                        "task_name": f"context_qa_{idx}",
+                    })
+    return out
+
+
+def _wrap_with_distractors(samples: List[Dict[str, str]], seed: int = 77) -> List[Dict[str, str]]:
+    """Pads short synthetic premises with distractor prose so chunked CLM learns selective recall."""
+    rng = random.Random(seed)
+    wrapped: List[Dict[str, str]] = []
+    for s in samples:
+        d1, d2 = rng.sample(_DISTRACTOR_PARAGRAPHS, 2)
+        pos = rng.choice(["start", "middle", "end"])
+        if pos == "start":
+            long_premise = f"{s['premise']}\n\n{d1}\n\n{d2}"
+        elif pos == "middle":
+            long_premise = f"{d1}\n\n{s['premise']}\n\n{d2}"
+        else:
+            long_premise = f"{d1}\n\n{d2}\n\n{s['premise']}"
+        wrapped.append({
+            **s,
+            "premise": long_premise,
+        })
+    return wrapped
+
+
 def create_paradigm_a_episodic_loader(
     tokenizer: PreTrainedTokenizer,
-    dataset_name_or_path: Optional[str] = None,
+    dataset_name_or_path: Optional[str] = "mixed",
     max_length: int = 512,
     num_episodes: int = 400,
+    support_mode: str = "chunked_clm",
+    chunk_size: int = 256,
+    chunk_stride: int = 192,
+    max_chunks: int = 16,
 ) -> List[ParadigmAEpisode]:
     """
     Creates episodes for Paradigm A meta-training.
-    Combines procedural multi-entity associative memory episodes with factual contextual QA pairs.
+    Supports:
+      - 'mixed' (default): blends HotpotQA + SQuAD + distractor-padded procedural memory episodes
+      - 'hotpotqa': multi-hop distractor QA from hotpotqa/hotpot_qa
+      - 'squad': Wikipedia reading comprehension from rajpurkar/squad
+      - 'synthetic': offline distractor-padded procedural episodes
+      - any HF dataset path with context/question/answer or input/instruction/output fields
     """
-    samples: List[Dict[str, str]] = generate_procedural_memory_episodes(num_episodes=num_episodes)
+    samples: List[Dict[str, str]] = []
+    ds_spec = (dataset_name_or_path or "mixed").strip()
 
-    if dataset_name_or_path and dataset_name_or_path != "synthetic":
+    if ds_spec.lower() == "mixed":
+        for key, quota in [("hotpotqa", num_episodes // 2), ("squad", num_episodes // 3)]:
+            try:
+                loaded = _load_hf_reading_qa_samples(key, max_samples=max(1, quota))
+                samples.extend(loaded)
+                print(f"[Paradigm A Data] Loaded {len(loaded)} real QA episodes from {key}.")
+            except Exception as e:
+                print(f"[Paradigm A Data] Note: Skipping {key} ({e}).")
+        remaining = max(num_episodes // 4, num_episodes - len(samples))
+        proc = generate_procedural_memory_episodes(num_episodes=remaining)
+        samples.extend(_wrap_with_distractors(proc) if support_mode == "chunked_clm" else proc)
+    elif ds_spec.lower() != "synthetic":
         try:
-            from datasets import load_dataset
-            print(f"[Paradigm A Data] Augmenting with factual QA instances from {dataset_name_or_path}...")
-            raw_data = load_dataset(dataset_name_or_path, split="train")
-            factual_prefixes = ("what", "which", "who", "where", "when", "how much", "how many")
-            added_alpaca = 0
-            for ex in raw_data:
-                premise = (ex.get("input") or "").strip()
-                question = (ex.get("instruction") or ex.get("prompt") or ex.get("question") or "").strip()
-                answer = (ex.get("output") or ex.get("response") or ex.get("answer") or "").strip()
-
-                if (
-                    premise
-                    and question
-                    and answer
-                    and 20 <= len(premise) <= 300
-                    and question.lower().startswith(factual_prefixes)
-                ):
-                    samples.append({
-                        "premise": str(premise),
-                        "question": str(question),
-                        "answer": str(answer),
-                        "task_name": f"context_qa_{added_alpaca}",
-                    })
-                    added_alpaca += 1
-                if added_alpaca >= num_episodes // 4:
-                    break
-            print(f"[Paradigm A Data] Prepared {len(samples)} associative memory training episodes.")
+            loaded = _load_hf_reading_qa_samples(ds_spec, max_samples=num_episodes)
+            samples.extend(loaded)
+            print(f"[Paradigm A Data] Loaded {len(loaded)} QA episodes from {ds_spec}.")
         except Exception as e:
-            print(f"[Paradigm A Data] Note: Using procedural + synthetic memory corpus ({e}).")
+            print(f"[Paradigm A Data] Note: Falling back to distractor-padded procedural corpus ({e}).")
+        if len(samples) < num_episodes:
+            proc = generate_procedural_memory_episodes(num_episodes=num_episodes - len(samples))
+            samples.extend(_wrap_with_distractors(proc) if support_mode == "chunked_clm" else proc)
+    else:
+        proc = generate_procedural_memory_episodes(num_episodes=num_episodes)
+        samples.extend(_wrap_with_distractors(proc) if support_mode == "chunked_clm" else proc)
 
-    # Interleave/shuffle procedural associative recall and factual QA episodes
+    print(
+        f"[Paradigm A Data] Prepared {len(samples)} episodes "
+        f"(support_mode={support_mode}, chunk_size={chunk_size}, stride={chunk_stride})."
+    )
+
     random.Random(101).shuffle(samples)
-    dataset = ParadigmADataset(samples=samples, tokenizer=tokenizer, max_length=max_length)
+    dataset = ParadigmADataset(
+        samples=samples,
+        tokenizer=tokenizer,
+        max_length=max_length,
+        support_mode=support_mode,
+        chunk_size=chunk_size,
+        chunk_stride=chunk_stride,
+        max_chunks=max_chunks,
+    )
     episodes = [dataset[i % len(dataset)] for i in range(num_episodes)]
     return episodes

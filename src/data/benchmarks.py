@@ -6,8 +6,11 @@ Evaluation benchmarks for Meta-MoLE-TTT:
 Provides answer extraction, evaluation loops, and benchmark datasets.
 """
 
+from collections import Counter
 from dataclasses import dataclass
+import random
 import re
+import string
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
@@ -309,5 +312,207 @@ def load_benchmark_suite(
                     )
                 )
 
+    return items[:num_samples]
+
+
+def _normalize_qa_text(text: str) -> str:
+    """Standard SQuAD/HotpotQA answer normalization (lowercase, strip articles & punctuation)."""
+    text = text.lower()
+    text = "".join(ch for ch in text if ch not in string.punctuation)
+    text = re.sub(r"\b(a|an|the)\b", " ", text)
+    return " ".join(text.split())
+
+
+def compute_qa_metrics(prediction: str, ground_truth: str) -> Dict[str, Any]:
+    """
+    Computes standard reading-comprehension QA metrics:
+      - em: Exact Match after SQuAD normalization
+      - f1: Token-level F1 overlap
+      - substring: Normalized ground_truth contained in normalized prediction
+    """
+    pred_norm = _normalize_qa_text(prediction)
+    gt_norm = _normalize_qa_text(ground_truth)
+
+    em = 1.0 if (gt_norm and pred_norm == gt_norm) else 0.0
+    substring = 1.0 if (gt_norm and gt_norm in pred_norm) else 0.0
+
+    pred_tokens = pred_norm.split()
+    gt_tokens = gt_norm.split()
+    if not pred_tokens or not gt_tokens:
+        f1 = 1.0 if pred_tokens == gt_tokens else 0.0
+    else:
+        common = Counter(pred_tokens) & Counter(gt_tokens)
+        num_same = sum(common.values())
+        if num_same == 0:
+            f1 = 0.0
+        else:
+            prec = num_same / len(pred_tokens)
+            rec = num_same / len(gt_tokens)
+            f1 = (2.0 * prec * rec) / (prec + rec)
+
+    return {
+        "em": em,
+        "f1": f1,
+        "substring": substring,
+    }
+
+
+_NIAH_HAYSTACK_PARAGRAPHS = [
+    "In coastal cartography, hydrographers measured tidal ranges using brass tide gauges bolted to granite piers. Seasonal barometric shifts frequently altered mean sea level readings by several centimeters across the harbor entrance.",
+    "Archive conservators cataloged nineteenth-century botanical plates pressed between acid-free rag sheets. Each specimen folder recorded the elevation, soil moisture, and flowering month observed by the field naturalist.",
+    "Regional railway timetables coordinated freight sidings with express passenger corridors through mechanical block signaling. Winter ice storms required crews to inspect switch heaters along mountain passes before dawn.",
+    "Metallurgists testing bronze alloys tracked cooling curves in sand-cast molds to reduce porosity near the rim. Trace additions of tin improved hardness while maintaining ductility under repeated thermal cycling.",
+    "Atmospheric physicists stationed at alpine observatories logged daily ozone column depths and solar irradiance spectra. Clear winter nights provided minimal water vapor interference for infrared calibration runs.",
+    "Urban planners reviewing canal lock operations analyzed barge wait times, reservoir refill rates, and seasonal drought contingencies. Automated sluice telemetry smoothed water dispatch between upper and lower basins.",
+    "Acoustic measurements inside timber-framed auditoriums revealed how ceiling baffles diffuse high-frequency reflections while preserving warmth in the lower cello register.",
+    "Marine biologists tagging pelagic seabirds mapped multi-thousand-kilometer foraging loops over continental shelf breaks where cold upwelling currents concentrate schooling krill.",
+]
+
+
+def _build_niah_benchmark(
+    num_samples: int = 12,
+    haystack_tokens: int = 1024,
+    seed: int = 42,
+) -> List[BenchmarkItem]:
+    """
+    Constructs a controlled Needle-in-a-Haystack (NIAH) benchmark at configurable context
+    lengths (~haystack_tokens words/tokens) with needles placed at start, middle, and end
+    to test lost-in-the-middle resistance and length extrapolation completely offline.
+    """
+    rng = random.Random(seed)
+    depths = ["start", "middle", "end"]
+    # Approx ~35 words per distractor paragraph; estimate ~1.3 tokens/word
+    target_words = max(120, int(haystack_tokens / 1.3))
+    items: List[BenchmarkItem] = []
+
+    for i in range(num_samples):
+        base_item = PARADIGM_A_SAMPLE_ITEMS[i % len(PARADIGM_A_SAMPLE_ITEMS)]
+        depth = depths[i % len(depths)]
+
+        # Assemble distractor paragraphs until reaching target_words
+        paras: List[str] = []
+        word_count = 0
+        while word_count < target_words:
+            p = rng.choice(_NIAH_HAYSTACK_PARAGRAPHS)
+            paras.append(p)
+            word_count += len(p.split())
+
+        if depth == "start":
+            insert_idx = min(1, len(paras))
+        elif depth == "middle":
+            insert_idx = len(paras) // 2
+        else:
+            insert_idx = max(0, len(paras) - 1)
+
+        paras.insert(insert_idx, base_item.context_premise or "")
+        long_context = "\n\n".join(paras)
+
+        items.append(
+            BenchmarkItem(
+                task_name=f"niah_{depth}_{haystack_tokens}t_{i+1}_{base_item.task_name}",
+                context_premise=long_context,
+                query_input=base_item.query_input,
+                ground_truth=base_item.ground_truth,
+            )
+        )
+    return items
+
+
+def load_paradigm_a_benchmark(
+    suite: str = "hotpotqa",
+    num_samples: int = 20,
+    haystack_tokens: int = 1024,
+    seed: int = 42,
+) -> List[BenchmarkItem]:
+    """
+    Loads Paradigm A (Document/Book -> Scratchpad -> Isolated Question) evaluation suites:
+      - 'sample': 6 built-in short sanity items
+      - 'niah': Offline Needle-in-a-Haystack at `haystack_tokens` length (start/middle/end)
+      - 'squad': Real Wikipedia reading comprehension (`rajpurkar/squad`, validation)
+      - 'hotpotqa': Real multi-hop distractor QA (`hotpotqa/hotpot_qa`, validation)
+      - 'quality': Real long-document / book-chapter QA (`emozilla/quality`, validation)
+    Automatically falls back to 'niah' if Hugging Face Hub is unreachable.
+    """
+    suite_key = suite.strip().lower()
+    if suite_key == "sample":
+        return PARADIGM_A_SAMPLE_ITEMS[:num_samples]
+    if suite_key == "niah":
+        return _build_niah_benchmark(num_samples=num_samples, haystack_tokens=haystack_tokens, seed=seed)
+
+    items: List[BenchmarkItem] = []
+    try:
+        from datasets import load_dataset
+
+        if suite_key in ("hotpotqa", "hotpot_qa"):
+            print(f"[Benchmark] Fetching {num_samples} items from hotpotqa/hotpot_qa (distractor, validation)...")
+            raw = load_dataset("hotpotqa/hotpot_qa", "distractor", split="validation")
+            for idx, row in enumerate(raw):
+                if len(items) >= num_samples:
+                    break
+                titles = row.get("context", {}).get("title", [])
+                sents_list = row.get("context", {}).get("sentences", [])
+                paragraphs = [f"{t}: " + " ".join(s) for t, s in zip(titles, sents_list)]
+                premise = "\n\n".join(paragraphs).strip()
+                q = (row.get("question") or "").strip()
+                a = (row.get("answer") or "").strip()
+                if premise and q and a:
+                    items.append(
+                        BenchmarkItem(
+                            task_name=f"hotpotqa_val_{idx+1}",
+                            context_premise=premise,
+                            query_input=q,
+                            ground_truth=a,
+                        )
+                    )
+        elif suite_key == "squad":
+            print(f"[Benchmark] Fetching {num_samples} items from rajpurkar/squad (validation)...")
+            raw = load_dataset("rajpurkar/squad", split="validation")
+            for idx, row in enumerate(raw):
+                if len(items) >= num_samples:
+                    break
+                premise = (row.get("context") or "").strip()
+                q = (row.get("question") or "").strip()
+                ans_texts = row.get("answers", {}).get("text", [])
+                a = ans_texts[0].strip() if ans_texts else ""
+                if premise and q and a:
+                    items.append(
+                        BenchmarkItem(
+                            task_name=f"squad_val_{idx+1}",
+                            context_premise=premise,
+                            query_input=q,
+                            ground_truth=a,
+                        )
+                    )
+        elif suite_key == "quality":
+            print(f"[Benchmark] Fetching {num_samples} items from emozilla/quality (validation)...")
+            raw = load_dataset("emozilla/quality", split="validation")
+            for idx, row in enumerate(raw):
+                if len(items) >= num_samples:
+                    break
+                article = (row.get("article") or "").strip()
+                q = (row.get("question") or "").strip()
+                options = row.get("options") or []
+                gold_idx = row.get("answer")
+                if article and q and options and isinstance(gold_idx, int) and 0 <= gold_idx < len(options):
+                    opt_str = "\n".join(f"{chr(65+j)}. {opt}" for j, opt in enumerate(options))
+                    full_q = f"{q}\n{opt_str}\nAnswer with the correct option text."
+                    items.append(
+                        BenchmarkItem(
+                            task_name=f"quality_val_{idx+1}",
+                            context_premise=article,
+                            query_input=full_q,
+                            ground_truth=options[gold_idx].strip(),
+                        )
+                    )
+        else:
+            raise ValueError(f"Unknown Paradigm A benchmark suite: {suite}")
+    except Exception as e:
+        print(f"[Benchmark] Warning: Could not load '{suite}' from Hugging Face ({e}). Falling back to offline NIAH.")
+        return _build_niah_benchmark(num_samples=num_samples, haystack_tokens=haystack_tokens, seed=seed)
+
+    if not items:
+        return _build_niah_benchmark(num_samples=num_samples, haystack_tokens=haystack_tokens, seed=seed)
+
+    print(f"[Benchmark] Loaded {len(items)} Paradigm A items for suite '{suite_key}'.")
     return items[:num_samples]
 

@@ -19,7 +19,12 @@ from typing import Any, Dict
 import torch
 import yaml
 
-from src.data.benchmarks import PARADIGM_A_SAMPLE_ITEMS, extract_answer
+from src.data.benchmarks import (
+    PARADIGM_A_SAMPLE_ITEMS,
+    compute_qa_metrics,
+    extract_answer,
+    load_paradigm_a_benchmark,
+)
 from src.data.paradigm_a_datamodule import create_paradigm_a_episodic_loader
 from src.data.stage1_datamodule import create_stage1_dataloader
 from src.models.model_wrapper import MetaMoLEModel
@@ -165,17 +170,27 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
         print(f"[Paradigm A] Loading surgery checkpoint from {surg_ckpt}...")
         mole_model.load_mole_weights(surg_ckpt, strict=False)
 
+    support_mode = s2_cfg.get("support_mode", "chunked_clm")
+    chunk_size = int(s2_cfg.get("chunk_size", 256))
+    chunk_stride = int(s2_cfg.get("chunk_stride", 192))
+    max_chunks = int(s2_cfg.get("max_chunks", 16))
+    inner_chunk_bs = int(s2_cfg.get("inner_chunk_batch_size", 2))
+
     episodes = create_paradigm_a_episodic_loader(
         tokenizer=tokenizer,
-        dataset_name_or_path=s2_cfg.get("dataset_name_or_path", "yahma/alpaca-cleaned"),
+        dataset_name_or_path=s2_cfg.get("dataset_name_or_path", "mixed"),
         max_length=s2_cfg.get("max_length", 512),
         num_episodes=s2_cfg.get("total_episodes", 200),
+        support_mode=support_mode,
+        chunk_size=chunk_size,
+        chunk_stride=chunk_stride,
+        max_chunks=max_chunks,
     )
 
     trainer = Stage2FOMAMLTrainer(
         model=mole_model,
         episodes=episodes,
-        inner_steps=s2_cfg.get("inner_steps", 3),
+        inner_steps=s2_cfg.get("inner_steps", 6),
         meta_lr_gate=float(s2_cfg.get("meta_lr_gate", 2e-4)),
         meta_lr_scratchpad=float(s2_cfg.get("meta_lr_scratchpad", 2e-4)),
         meta_lr_eta=float(s2_cfg.get("meta_lr_eta", 1e-3)),
@@ -184,6 +199,7 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
         lambda_kl=float(s2_cfg.get("lambda_kl", 0.1)),
         meta_batch_size=s2_cfg.get("meta_batch_size", 2),
         total_episodes=s2_cfg.get("total_episodes", 200),
+        inner_chunk_batch_size=inner_chunk_bs,
         logging_episodes=s2_cfg.get("logging_episodes", 20),
         save_episodes=s2_cfg.get("save_episodes", 100),
         output_dir=s2_cfg.get("output_dir", "checkpoints/paradigm_a/stage2"),
@@ -193,17 +209,29 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
     print("[Paradigm A] Stage 2 Meta-Training Completed.")
 
 
-def run_eval(cfg: Dict[str, Any], device: torch.device):
-    print("=" * 70)
-    print("PARADIGM A - EVALUATION: Fast-Weight Scratchpad Memory Retrieval")
-    print("Testing if B_dyn compiled facts can be retrieved from an isolated question")
-    print("=" * 70)
+def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = False):
+    inf_cfg = cfg["inference"]
+    suite = inf_cfg.get("eval_suite", "hotpotqa")
+    num_samples = int(inf_cfg.get("eval_num_samples", 20))
+    haystack_tokens = int(inf_cfg.get("haystack_tokens", 1024))
+    support_mode = inf_cfg.get("support_mode", "chunked_clm")
+    chunk_size = int(inf_cfg.get("chunk_size", 256))
+    chunk_stride = int(inf_cfg.get("chunk_stride", 192))
+    max_chunks = int(inf_cfg.get("max_chunks", 32))
+    inner_chunk_bs = int(inf_cfg.get("inner_chunk_batch_size", 2))
+    max_new_tokens = int(inf_cfg.get("max_new_tokens", 64))
+
+    print("=" * 75)
+    print(f"PARADIGM A - EVALUATION: Suite='{suite}' | Mode='{support_mode}'")
+    print(f"Chunked CLM: chunk_size={chunk_size}, stride={chunk_stride}, max_chunks={max_chunks}")
+    print("=" * 75)
+
     mole_model, tokenizer = build_model_and_tokenizer(cfg, device)
     s2_ckpt = cfg["stage2"].get("output_dir", "checkpoints/paradigm_a/stage2")
 
     mole_model.expand_for_stage2_surgery(
         freeze_static_experts=cfg["surgery"].get("freeze_static_experts", True),
-        scratchpad_bias_init=float(cfg["surgery"].get("scratchpad_bias_init", 0.5)),
+        scratchpad_bias_init=float(cfg["surgery"].get("scratchpad_bias_init", 0.8)),
     )
     if os.path.exists(os.path.join(s2_ckpt, "meta_mole_weights.pt")):
         print(f"[Paradigm A] Loading trained checkpoint from {s2_ckpt}...")
@@ -212,38 +240,60 @@ def run_eval(cfg: Dict[str, Any], device: torch.device):
     engine = TTTInferenceEngine(
         model=mole_model,
         tokenizer=tokenizer,
-        inner_steps=cfg["inference"].get("inner_steps", 10),
+        inner_steps=inf_cfg.get("inner_steps", 8),
+        support_mode=support_mode,
+        chunk_size=chunk_size,
+        chunk_stride=chunk_stride,
+        max_chunks=max_chunks,
+        inner_chunk_batch_size=inner_chunk_bs,
+        use_memory_eta_floor=bool(inf_cfg.get("use_memory_eta_floor", False)),
         device=device,
     )
 
-    items = PARADIGM_A_SAMPLE_ITEMS
-    print(f"\nRunning {len(items)} held-out fast-weight memory retrieval tests:\n")
+    items = load_paradigm_a_benchmark(
+        suite=suite,
+        num_samples=num_samples,
+        haystack_tokens=haystack_tokens,
+    )
+    print(f"\nRunning {len(items)} Paradigm A evaluation items:\n")
 
-    base_correct = 0
-    mole_mem_correct = 0
-    mole_full_correct = 0
+    stats = {
+        "base_zero": {"em": 0.0, "f1": 0.0, "sub": 0.0},
+        "base_full": {"em": 0.0, "f1": 0.0, "sub": 0.0},
+        "mole_mem": {"em": 0.0, "f1": 0.0, "sub": 0.0},
+        "perk_ablation": {"em": 0.0, "f1": 0.0, "sub": 0.0},
+    }
 
     for idx, item in enumerate(items):
+        premise_words = len((item.context_premise or "").split())
         print("-" * 75)
-        print(f"Test [{idx+1}/{len(items)}]: {item.task_name}")
-        print(f"Context Premise : \"{item.context_premise}\"")
-        print(f"Target Query    : \"{item.query_input}\"")
-        print(f"Ground Truth    : {item.ground_truth}")
+        print(f"Test [{idx+1}/{len(items)}]: {item.task_name} (~{premise_words} words)")
+        print(f"Target Query : \"{item.query_input[:120]}\"")
+        print(f"Ground Truth : {item.ground_truth}")
 
-        full_context_query = f"{item.context_premise}\n{item.query_input}"
+        full_context_query = f"{item.context_premise}\n\nQuestion: {item.query_input}"
 
-        # 1. Base Model Baseline (100% Information: Full Premise + Query in prompt)
         orig_scalings = [(l.scaling, l.dyn_scaling) for l in mole_model.mole_layers]
         orig_steps = engine.inner_steps
+
+        # 1. Base Model (Zero Context in Prompt — sanity check)
         for l in mole_model.mole_layers:
             l.scaling = 0.0
             l.dyn_scaling = 0.0
         engine.inner_steps = 0
-        base_out = engine.adapt_and_generate(
+        base_zero_out = engine.adapt_and_generate(
+            query_prompt=item.query_input,
+            few_shot_demos=None,
+            context_premise=None,
+            max_new_tokens=max_new_tokens,
+        ).strip().replace("\n", " ")
+
+        # 2. Base Model (Full Context in Prompt — prompt-stuffing reference)
+        base_full_out = engine.adapt_and_generate(
             query_prompt=full_context_query,
             few_shot_demos=None,
             context_premise=None,
-            max_new_tokens=64,
+            max_new_tokens=max_new_tokens,
         ).strip().replace("\n", " ")
 
         # Restore scaling & inner steps
@@ -251,48 +301,55 @@ def run_eval(cfg: Dict[str, Any], device: torch.device):
             l.scaling, l.dyn_scaling = orig_scalings[l_i]
         engine.inner_steps = orig_steps
 
-        # 2. Meta-MoLE-TTT (Paradigm A: Fast-Weight Memory Recall - Zero Context in Prompt)
-        # Compiles premise into B_dyn via TTT, then answers query WITHOUT premise in prompt!
+        # 3. Meta-MoLE-TTT (Chunked CLM Scratchpad — Zero Context in Prompt)
         mole_mem_out = engine.adapt_and_generate(
             query_prompt=item.query_input,
             few_shot_demos=None,
             context_premise=item.context_premise,
-            max_new_tokens=64,
+            max_new_tokens=max_new_tokens,
         ).strip().replace("\n", " ")
 
-        # 3. Meta-MoLE-TTT (Full 100% Context + TTT Working Memory)
-        mole_full_out = engine.adapt_and_generate(
-            query_prompt=full_context_query,
-            few_shot_demos=None,
-            context_premise=item.context_premise,
-            max_new_tokens=64,
-        ).strip().replace("\n", " ")
+        m_bz = compute_qa_metrics(base_zero_out, item.ground_truth)
+        m_bf = compute_qa_metrics(base_full_out, item.ground_truth)
+        m_mm = compute_qa_metrics(mole_mem_out, item.ground_truth)
 
-        gt = item.ground_truth.lower().strip()
-        base_pass = gt in base_out.lower()
-        mole_mem_pass = gt in mole_mem_out.lower()
-        mole_full_pass = gt in mole_full_out.lower()
+        for key, m in [("base_zero", m_bz), ("base_full", m_bf), ("mole_mem", m_mm)]:
+            stats[key]["em"] += m["em"]
+            stats[key]["f1"] += m["f1"]
+            stats[key]["sub"] += m["substring"]
 
-        if base_pass:
-            base_correct += 1
-        if mole_mem_pass:
-            mole_mem_correct += 1
-        if mole_full_pass:
-            mole_full_correct += 1
+        print(f"  [1. Base (Zero Context)]         F1={m_bz['f1']:.2f} Sub={int(m_bz['substring'])} | {base_zero_out[:65]}")
+        print(f"  [2. Base (Full Context Prompt)]  F1={m_bf['f1']:.2f} Sub={int(m_bf['substring'])} | {base_full_out[:65]}")
+        print(f"  [3. Meta-MoLE-TTT (Scratchpad)]  F1={m_mm['f1']:.2f} Sub={int(m_mm['substring'])} | {mole_mem_out[:65]}")
 
-        base_status = "✓ PASS" if base_pass else "✗ FAIL"
-        mole_mem_status = "✓ PASS" if mole_mem_pass else "✗ FAIL"
-        mole_full_status = "✓ PASS" if mole_full_pass else "✗ FAIL"
+        # 4. Optional Single-LoRA CLM TTT (PERK-style ablation: disable static experts, fixed eta)
+        if compare_perk:
+            for l in mole_model.mole_layers:
+                l.scaling = 0.0
+            engine.ad_hoc_eta = 0.1
+            perk_out = engine.adapt_and_generate(
+                query_prompt=item.query_input,
+                few_shot_demos=None,
+                context_premise=item.context_premise,
+                max_new_tokens=max_new_tokens,
+            ).strip().replace("\n", " ")
+            engine.ad_hoc_eta = None
+            for l_i, l in enumerate(mole_model.mole_layers):
+                l.scaling, l.dyn_scaling = orig_scalings[l_i]
+            m_pk = compute_qa_metrics(perk_out, item.ground_truth)
+            stats["perk_ablation"]["em"] += m_pk["em"]
+            stats["perk_ablation"]["f1"] += m_pk["f1"]
+            stats["perk_ablation"]["sub"] += m_pk["substring"]
+            print(f"  [4. Single-LoRA TTT (PERK-style)] F1={m_pk['f1']:.2f} Sub={int(m_pk['substring'])} | {perk_out[:65]}")
 
-        print(f"  [1. Base Model (100% Full Context in Prompt)]      : [{base_status}] Output: {base_out[:60]}")
-        print(f"  [2. Meta-MoLE-TTT (Zero Context in Prompt Memory)] : [{mole_mem_status}] Output: {mole_mem_out[:60]}")
-        print(f"  [3. Meta-MoLE-TTT (100% Full Context + TTT Memory)]: [{mole_full_status}] Output: {mole_full_out[:60]}")
-
+    n = max(1, len(items))
     print("\n" + "=" * 75)
-    print("PARADIGM A BENCHMARK SUMMARY")
-    print(f"1. Base Model (100% Full Context in Prompt)       : {base_correct}/{len(items)} ({base_correct/len(items)*100:.1f}%)")
-    print(f"2. Meta-MoLE-TTT (Zero Context in Prompt Memory)  : {mole_mem_correct}/{len(items)} ({mole_mem_correct/len(items)*100:.1f}%)")
-    print(f"3. Meta-MoLE-TTT (100% Full Context + TTT Memory) : {mole_full_correct}/{len(items)} ({mole_full_correct/len(items)*100:.1f}%)")
+    print(f"PARADIGM A SUMMARY | Suite='{suite}' (N={len(items)}) | Mode='{support_mode}'")
+    print(f"1. Base Model (Zero Context)         : EM={stats['base_zero']['em']/n*100:5.1f}% | F1={stats['base_zero']['f1']/n*100:5.1f}% | Sub={stats['base_zero']['sub']/n*100:5.1f}%")
+    print(f"2. Base Model (Full Context Prompt)  : EM={stats['base_full']['em']/n*100:5.1f}% | F1={stats['base_full']['f1']/n*100:5.1f}% | Sub={stats['base_full']['sub']/n*100:5.1f}%")
+    print(f"3. Meta-MoLE-TTT (Scratchpad Memory) : EM={stats['mole_mem']['em']/n*100:5.1f}% | F1={stats['mole_mem']['f1']/n*100:5.1f}% | Sub={stats['mole_mem']['sub']/n*100:5.1f}%")
+    if compare_perk:
+        print(f"4. Single-LoRA TTT (PERK-style)      : EM={stats['perk_ablation']['em']/n*100:5.1f}% | F1={stats['perk_ablation']['f1']/n*100:5.1f}% | Sub={stats['perk_ablation']['sub']/n*100:5.1f}%")
     print("=" * 75)
 
 
@@ -308,6 +365,23 @@ def main():
     )
     parser.add_argument("--device", type=str, default=None, help="Device (cuda or cpu)")
     parser.add_argument("--episodes", type=int, default=None, help="Override total_episodes for Stage 2")
+    parser.add_argument(
+        "--suite",
+        type=str,
+        default=None,
+        choices=["sample", "niah", "squad", "hotpotqa", "quality"],
+        help="Override Paradigm A evaluation suite",
+    )
+    parser.add_argument("--num-samples", type=int, default=None, help="Override number of eval samples")
+    parser.add_argument("--haystack-tokens", type=int, default=None, help="Override NIAH haystack token length")
+    parser.add_argument(
+        "--support-mode",
+        type=str,
+        default=None,
+        choices=["chunked_clm", "regex"],
+        help="Override inner-loop support formatting mode",
+    )
+    parser.add_argument("--compare-perk", action="store_true", help="Include Single-LoRA CLM TTT (PERK-style) ablation row")
     args = parser.parse_args()
 
     device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -316,6 +390,15 @@ def main():
     cfg = load_config(args.config)
     if args.episodes is not None:
         cfg["stage2"]["total_episodes"] = args.episodes
+    if args.suite is not None:
+        cfg["inference"]["eval_suite"] = args.suite
+    if args.num_samples is not None:
+        cfg["inference"]["eval_num_samples"] = args.num_samples
+    if args.haystack_tokens is not None:
+        cfg["inference"]["haystack_tokens"] = args.haystack_tokens
+    if args.support_mode is not None:
+        cfg["stage2"]["support_mode"] = args.support_mode
+        cfg["inference"]["support_mode"] = args.support_mode
 
     if args.stage == "1":
         run_stage1(cfg, device)
@@ -324,7 +407,7 @@ def main():
     elif args.stage == "2":
         run_stage2(cfg, device)
     elif args.stage == "eval":
-        run_eval(cfg, device)
+        run_eval(cfg, device, compare_perk=args.compare_perk)
     elif args.stage == "full":
         s2_out = cfg["stage2"].get("output_dir", "checkpoints/paradigm_a/stage2")
         surg_out = cfg["surgery"].get("output_dir", "checkpoints/paradigm_a/stage2_init")
@@ -333,7 +416,7 @@ def main():
         ):
             run_surgery(cfg, device)
         run_stage2(cfg, device)
-        run_eval(cfg, device)
+        run_eval(cfg, device, compare_perk=args.compare_perk)
 
 
 if __name__ == "__main__":

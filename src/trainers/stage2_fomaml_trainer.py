@@ -60,6 +60,7 @@ class Stage2FOMAMLTrainer:
         lambda_kl: float = 0.1,
         meta_batch_size: int = 2,
         total_episodes: int = 1000,
+        inner_chunk_batch_size: int = 2,
         inner_grad_clip: float = 1.0,
         outer_grad_clip: float = 1.0,
         logging_episodes: int = 10,
@@ -75,6 +76,7 @@ class Stage2FOMAMLTrainer:
         self.lambda_kl = lambda_kl
         self.meta_batch_size = meta_batch_size
         self.total_episodes = total_episodes
+        self.inner_chunk_batch_size = max(1, int(inner_chunk_batch_size))
         self.inner_grad_clip = inner_grad_clip
         self.outer_grad_clip = outer_grad_clip
         self.logging_episodes = logging_episodes
@@ -127,11 +129,25 @@ class Stage2FOMAMLTrainer:
         s_mask = support_batch["attention_mask"].to(self.device)
         s_labels = support_batch["labels"].to(self.device)
 
-        # Step 0: Record reference routing distribution and initial adaptable parameters
+        num_chunks = s_input_ids.shape[0]
+        chunk_bs = min(self.inner_chunk_batch_size, num_chunks)
+        chunk_slices = [
+            (start, min(start + chunk_bs, num_chunks))
+            for start in range(0, num_chunks, chunk_bs)
+        ]
+        num_mini_batches = len(chunk_slices)
+        total_inner_steps = max(self.inner_steps, num_mini_batches)
+
+        # Step 0: Record reference routing distribution per chunk mini-batch (constant VRAM)
+        ref_gates_cache: Dict[int, List[torch.Tensor]] = {}
         with torch.no_grad():
             self.model.reset_adapted_params()
-            ref_output = self.model(input_ids=s_input_ids, attention_mask=s_mask)
-            ref_gates_list = [g.detach() for g in ref_output.router_gates_list]
+            for mb_idx, (c_start, c_end) in enumerate(chunk_slices):
+                ref_output = self.model(
+                    input_ids=s_input_ids[c_start:c_end],
+                    attention_mask=s_mask[c_start:c_end],
+                )
+                ref_gates_cache[mb_idx] = [g.detach() for g in ref_output.router_gates_list]
 
         # Initialize current state phi^(0) and Solution 3 inner-loop momentum buffers
         current_phi: List[Dict[str, torch.Tensor]] = []
@@ -154,14 +170,21 @@ class Stage2FOMAMLTrainer:
 
         momentum_beta = 0.5
 
-        # Run k inner steps with Solution 2 (SDPBackend.MATH for create_graph=True on final step)
+        # Run streaming mini-batch inner steps with Solution 2 (SDPBackend.MATH on final step)
         # and Solution 3 (Inner-Loop Momentum + Cosine Step Decay)
-        for step_t in range(self.inner_steps):
-            is_last_step = (step_t == self.inner_steps - 1)
-            if self.inner_steps > 1:
-                cos_decay = 0.35 + 0.65 * 0.5 * (1.0 + math.cos(math.pi * step_t / (self.inner_steps - 1)))
+        for step_t in range(total_inner_steps):
+            is_last_step = (step_t == total_inner_steps - 1)
+            if total_inner_steps > 1:
+                cos_decay = 0.35 + 0.65 * 0.5 * (1.0 + math.cos(math.pi * step_t / (total_inner_steps - 1)))
             else:
                 cos_decay = 1.0
+
+            mb_idx = step_t % num_mini_batches
+            c_start, c_end = chunk_slices[mb_idx]
+            mb_input_ids = s_input_ids[c_start:c_end]
+            mb_mask = s_mask[c_start:c_end]
+            mb_labels = s_labels[c_start:c_end]
+            ref_gates_list = ref_gates_cache[mb_idx]
 
             # On the final step, re-attach meta-parameters via straight-through bridge
             if is_last_step and step_t > 0:
@@ -186,11 +209,11 @@ class Stage2FOMAMLTrainer:
             # Solution 2: Use MATH SDPA kernel on the final step so create_graph=True is supported
             sdpa_ctx = _math_sdpa_context() if is_last_step else nullcontext()
             with sdpa_ctx:
-                # Forward pass on support context
+                # Forward pass on support chunk mini-batch
                 s_out = self.model(
-                    input_ids=s_input_ids,
-                    attention_mask=s_mask,
-                    labels=s_labels,
+                    input_ids=mb_input_ids,
+                    attention_mask=mb_mask,
+                    labels=mb_labels,
                 )
                 s_ce_loss = s_out.loss
 
