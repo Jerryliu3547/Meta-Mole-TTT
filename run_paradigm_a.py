@@ -171,10 +171,12 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
         mole_model.load_mole_weights(surg_ckpt, strict=False)
 
     support_mode = s2_cfg.get("support_mode", "chunked_clm")
+    maml_mode = s2_cfg.get("maml_mode", "fomaml")
     chunk_size = int(s2_cfg.get("chunk_size", 256))
     chunk_stride = int(s2_cfg.get("chunk_stride", 192))
     max_chunks = int(s2_cfg.get("max_chunks", 16))
     inner_chunk_bs = int(s2_cfg.get("inner_chunk_batch_size", 2))
+    haystack_tokens = int(s2_cfg.get("haystack_tokens", 512))
 
     episodes = create_paradigm_a_episodic_loader(
         tokenizer=tokenizer,
@@ -185,6 +187,7 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
         chunk_size=chunk_size,
         chunk_stride=chunk_stride,
         max_chunks=max_chunks,
+        haystack_tokens=haystack_tokens,
     )
 
     trainer = Stage2FOMAMLTrainer(
@@ -200,6 +203,7 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
         meta_batch_size=s2_cfg.get("meta_batch_size", 2),
         total_episodes=s2_cfg.get("total_episodes", 200),
         inner_chunk_batch_size=inner_chunk_bs,
+        maml_mode=maml_mode,
         logging_episodes=s2_cfg.get("logging_episodes", 20),
         save_episodes=s2_cfg.get("save_episodes", 100),
         output_dir=s2_cfg.get("output_dir", "checkpoints/paradigm_a/stage2"),
@@ -263,6 +267,9 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
         "mole_mem": {"em": 0.0, "f1": 0.0, "sub": 0.0},
         "perk_ablation": {"em": 0.0, "f1": 0.0, "sub": 0.0},
     }
+    depth_stats: Dict[str, Dict[str, float]] = {
+        d: {"n": 0.0, "sub": 0.0, "f1": 0.0} for d in ("start", "middle", "end")
+    }
 
     for idx, item in enumerate(items):
         premise_words = len((item.context_premise or "").split())
@@ -308,6 +315,7 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
             context_premise=item.context_premise,
             max_new_tokens=max_new_tokens,
         ).strip().replace("\n", " ")
+        adapt_stats = dict(engine.last_adaptation_stats)
 
         m_bz = compute_qa_metrics(base_zero_out, item.ground_truth)
         m_bf = compute_qa_metrics(base_full_out, item.ground_truth)
@@ -318,9 +326,20 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
             stats[key]["f1"] += m["f1"]
             stats[key]["sub"] += m["substring"]
 
+        if suite == "niah":
+            parts = item.task_name.split("_")
+            if len(parts) > 1 and parts[1] in depth_stats:
+                depth_stats[parts[1]]["n"] += 1.0
+                depth_stats[parts[1]]["sub"] += m_mm["substring"]
+                depth_stats[parts[1]]["f1"] += m_mm["f1"]
+
+        clm_str = (
+            f"CLM={adapt_stats.get('inner_ce_start', 0.0):.2f}->{adapt_stats.get('inner_ce_end', 0.0):.2f} "
+            f"g_dyn={adapt_stats.get('mean_gate_dyn', 0.0):.2f}"
+        )
         print(f"  [1. Base (Zero Context)]         F1={m_bz['f1']:.2f} Sub={int(m_bz['substring'])} | {base_zero_out[:65]}")
         print(f"  [2. Base (Full Context Prompt)]  F1={m_bf['f1']:.2f} Sub={int(m_bf['substring'])} | {base_full_out[:65]}")
-        print(f"  [3. Meta-MoLE-TTT (Scratchpad)]  F1={m_mm['f1']:.2f} Sub={int(m_mm['substring'])} | {mole_mem_out[:65]}")
+        print(f"  [3. Meta-MoLE-TTT (Scratchpad)]  F1={m_mm['f1']:.2f} Sub={int(m_mm['substring'])} ({clm_str}) | {mole_mem_out[:55]}")
 
         # 4. Optional Single-LoRA CLM TTT (PERK-style ablation: disable static experts, fixed eta)
         if compare_perk:
@@ -350,6 +369,17 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
     print(f"3. Meta-MoLE-TTT (Scratchpad Memory) : EM={stats['mole_mem']['em']/n*100:5.1f}% | F1={stats['mole_mem']['f1']/n*100:5.1f}% | Sub={stats['mole_mem']['sub']/n*100:5.1f}%")
     if compare_perk:
         print(f"4. Single-LoRA TTT (PERK-style)      : EM={stats['perk_ablation']['em']/n*100:5.1f}% | F1={stats['perk_ablation']['f1']/n*100:5.1f}% | Sub={stats['perk_ablation']['sub']/n*100:5.1f}%")
+    if suite == "niah":
+        print("-" * 75)
+        print("NIAH DEPTH BREAKDOWN (Meta-MoLE-TTT Scratchpad):")
+        for depth in ("start", "middle", "end"):
+            dn = depth_stats[depth]["n"]
+            if dn > 0:
+                print(
+                    f"  Depth={depth:<6} (N={int(dn):2d}) : "
+                    f"F1={depth_stats[depth]['f1']/dn*100:5.1f}% | "
+                    f"Sub={depth_stats[depth]['sub']/dn*100:5.1f}%"
+                )
     print("=" * 75)
 
 
@@ -366,6 +396,31 @@ def main():
     parser.add_argument("--device", type=str, default=None, help="Device (cuda or cpu)")
     parser.add_argument("--episodes", type=int, default=None, help="Override total_episodes for Stage 2")
     parser.add_argument(
+        "--dataset",
+        type=str,
+        default=None,
+        help="Override Stage 2 dataset_name_or_path (e.g. niah, mixed, hotpotqa, squad)",
+    )
+    parser.add_argument(
+        "--maml-mode",
+        type=str,
+        default=None,
+        choices=["fomaml", "full"],
+        help="Override Stage 2 MAML mode ('fomaml' vs true second-order 'full')",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default=None,
+        help="Override Stage 2 checkpoint directory (used by both --stage 2 and --stage eval)",
+    )
+    parser.add_argument(
+        "--inner-steps",
+        type=int,
+        default=None,
+        help="Override inner_steps for both Stage 2 and inference",
+    )
+    parser.add_argument(
         "--suite",
         type=str,
         default=None,
@@ -373,7 +428,7 @@ def main():
         help="Override Paradigm A evaluation suite",
     )
     parser.add_argument("--num-samples", type=int, default=None, help="Override number of eval samples")
-    parser.add_argument("--haystack-tokens", type=int, default=None, help="Override NIAH haystack token length")
+    parser.add_argument("--haystack-tokens", type=int, default=None, help="Override NIAH haystack token length (Stage 2 + eval)")
     parser.add_argument(
         "--support-mode",
         type=str,
@@ -390,11 +445,21 @@ def main():
     cfg = load_config(args.config)
     if args.episodes is not None:
         cfg["stage2"]["total_episodes"] = args.episodes
+    if args.dataset is not None:
+        cfg["stage2"]["dataset_name_or_path"] = args.dataset
+    if args.maml_mode is not None:
+        cfg["stage2"]["maml_mode"] = args.maml_mode
+    if args.output_dir is not None:
+        cfg["stage2"]["output_dir"] = args.output_dir
+    if args.inner_steps is not None:
+        cfg["stage2"]["inner_steps"] = args.inner_steps
+        cfg["inference"]["inner_steps"] = args.inner_steps
     if args.suite is not None:
         cfg["inference"]["eval_suite"] = args.suite
     if args.num_samples is not None:
         cfg["inference"]["eval_num_samples"] = args.num_samples
     if args.haystack_tokens is not None:
+        cfg["stage2"]["haystack_tokens"] = args.haystack_tokens
         cfg["inference"]["haystack_tokens"] = args.haystack_tokens
     if args.support_mode is not None:
         cfg["stage2"]["support_mode"] = args.support_mode

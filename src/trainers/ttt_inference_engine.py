@@ -55,6 +55,7 @@ class TTTInferenceEngine:
         self.inner_chunk_batch_size = max(1, int(inner_chunk_batch_size))
         self.use_memory_eta_floor = use_memory_eta_floor
         self.ad_hoc_eta: Optional[float] = None
+        self.last_adaptation_stats: Dict[str, float] = {}
 
         if device is None:
             self.device = next(self.model.parameters()).device
@@ -171,6 +172,9 @@ class TTTInferenceEngine:
             })
 
         momentum_beta = 0.5
+        inner_ce_start: Optional[float] = None
+        inner_ce_end: float = 0.0
+        gate_dyn_vals: List[float] = []
 
         for step_t in range(total_inner_steps):
             self.model.set_adapted_params(current_phi)
@@ -193,6 +197,11 @@ class TTTInferenceEngine:
                 labels=mb_labels,
             )
             loss_ce = output.loss
+            if loss_ce is not None:
+                ce_val = float(loss_ce.detach().item())
+                if inner_ce_start is None:
+                    inner_ce_start = ce_val
+                inner_ce_end = ce_val
 
             # Solution 3: Soft brake when support batch CE loss is already saturated (< 0.08)
             if loss_ce is not None and loss_ce.item() < 0.08:
@@ -235,8 +244,11 @@ class TTTInferenceEngine:
                     ])
 
                 if l_idx < len(output.router_gates_list) and l_idx < len(ref_gates):
+                    g_layer = output.router_gates_list[l_idx]
+                    if g_layer.shape[-1] > layer.num_experts:
+                        gate_dyn_vals.append(float(g_layer[..., layer.num_experts].detach().mean().item()))
                     total_kl = total_kl + compute_kl_trust_region_loss(
-                        output.router_gates_list[l_idx],
+                        g_layer,
                         ref_gates[l_idx],
                         num_static_experts=layer.num_experts,
                     )
@@ -286,6 +298,13 @@ class TTTInferenceEngine:
 
             current_phi = next_phi
 
+        self.last_adaptation_stats = {
+            "inner_ce_start": inner_ce_start if inner_ce_start is not None else 0.0,
+            "inner_ce_end": inner_ce_end,
+            "num_chunks": float(num_chunks),
+            "total_steps": float(total_inner_steps),
+            "mean_gate_dyn": sum(gate_dyn_vals) / max(1, len(gate_dyn_vals)),
+        }
         return current_phi
 
     def adapt_and_generate(

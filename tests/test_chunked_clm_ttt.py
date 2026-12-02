@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from src.data.benchmarks import compute_qa_metrics, load_paradigm_a_benchmark
 from src.data.paradigm_a_datamodule import (
     ParadigmADataset,
+    create_paradigm_a_episodic_loader,
     format_chunked_clm_support_batch,
 )
 from src.models.model_wrapper import MetaMoLEModel
@@ -198,3 +199,84 @@ def test_streaming_minibatch_fomaml_and_ttt_stateless_reset():
     for layer in ttt_layers:
         assert layer._adapted_params is None
         assert torch.all(layer.B_dyn == 0)
+    assert "inner_ce_start" in engine.last_adaptation_stats
+    assert "mean_gate_dyn" in engine.last_adaptation_stats
+
+
+def test_full_maml_receives_gradients_from_first_chunk_and_niah_loader():
+    """
+    Verifies:
+      1. `maml_mode='full'` runs create_graph=True across all 3 chunk mini-batches and
+         populates finite, non-zero meta-gradients on router_weight, router_bias, A_dyn,
+         and raw_eta_B_dyn.
+      2. Changing ONLY Chunk 0 (while keeping Chunks 1-2 identical) changes the outer
+         meta-gradient on router_weight under Full MAML, proving second-order credit
+         assignment reaches the first chunk.
+      3. `dataset_name_or_path='niah'` produces multi-chunk start/middle/end episodes.
+    """
+    tok = _DummyTokenizer()
+    niah_eps = create_paradigm_a_episodic_loader(
+        tokenizer=tok,
+        dataset_name_or_path="niah",
+        num_episodes=3,
+        support_mode="chunked_clm",
+        chunk_size=32,
+        chunk_stride=24,
+        max_chunks=8,
+        haystack_tokens=160,
+    )
+    assert len(niah_eps) == 3
+    assert all(ep.support_batch["input_ids"].shape[0] >= 3 for ep in niah_eps)
+
+    def _run_full_maml_grad(chunk0_text: str):
+        torch.manual_seed(123)
+        base = _TinyCausalLM(vocab_size=256, d_model=32, num_layers=2)
+        mole = MetaMoLEModel(
+            base_model=base,
+            target_modules=["q_proj", "v_proj", "o_proj"],
+            num_experts=3,
+            rank=4,
+            alpha=0.4,
+            ttt_layer_indices="upper_half",
+        )
+        mole.expand_for_stage2_surgery(freeze_static_experts=True, scratchpad_bias_init=0.8)
+
+        # 3 distinct chunks: Chunk 0 varies, Chunks 1-2 are identical distractors
+        distractor = " ".join(f"dist_{i}" for i in range(24))
+        premise = f"{chunk0_text} {distractor}"
+        ds = ParadigmADataset(
+            samples=[{"premise": premise, "question": "What is secret?", "answer": "alpha", "task_name": "c0"}],
+            tokenizer=tok,
+            max_length=64,
+            support_mode="chunked_clm",
+            chunk_size=12,
+            chunk_stride=12,
+            max_chunks=3,
+        )
+        ep = ds[0]
+        assert ep.support_batch["input_ids"].shape[0] == 3
+
+        trainer = Stage2FOMAMLTrainer(
+            model=mole,
+            episodes=[ep],
+            inner_steps=3,
+            meta_batch_size=1,
+            total_episodes=1,
+            inner_chunk_batch_size=1,
+            maml_mode="full",
+        )
+        metrics = trainer.train_episode(ep)
+        assert "inner_ce_start" in metrics and "mean_gate_dyn" in metrics
+
+        ttt_layers = [l for l in mole.mole_layers if l.is_ttt_layer]
+        for layer in ttt_layers:
+            assert layer.router_weight.grad is not None and torch.isfinite(layer.router_weight.grad).all()
+            assert layer.router_bias.grad is not None and torch.isfinite(layer.router_bias.grad).all()
+            assert layer.A_dyn.grad is not None and layer.A_dyn.grad.norm().item() > 0
+            assert layer.raw_eta_B_dyn.grad is not None and torch.isfinite(layer.raw_eta_B_dyn.grad).all()
+        return ttt_layers[0].router_weight.grad.detach().clone()
+
+    g1 = _run_full_maml_grad(" ".join(f"needle_a_{i}" for i in range(12)))
+    g2 = _run_full_maml_grad(" ".join(f"needle_b_{i}" for i in range(12)))
+    assert g1.norm().item() > 0
+    assert (g1 - g2).norm().item() > 0, "Full MAML router_weight grad must depend on Chunk 0!"

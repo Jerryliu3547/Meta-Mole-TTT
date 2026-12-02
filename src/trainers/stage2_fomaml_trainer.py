@@ -61,6 +61,7 @@ class Stage2FOMAMLTrainer:
         meta_batch_size: int = 2,
         total_episodes: int = 1000,
         inner_chunk_batch_size: int = 2,
+        maml_mode: str = "fomaml",
         inner_grad_clip: float = 1.0,
         outer_grad_clip: float = 1.0,
         logging_episodes: int = 10,
@@ -77,7 +78,11 @@ class Stage2FOMAMLTrainer:
         self.meta_batch_size = meta_batch_size
         self.total_episodes = total_episodes
         self.inner_chunk_batch_size = max(1, int(inner_chunk_batch_size))
+        self.maml_mode = (maml_mode or "fomaml").strip().lower()
+        if self.maml_mode not in ("fomaml", "full"):
+            raise ValueError(f"Unsupported maml_mode='{maml_mode}'. Choose 'fomaml' or 'full'.")
         self.inner_grad_clip = inner_grad_clip
+        self._last_inner_stats: Dict[str, float] = {}
         self.outer_grad_clip = outer_grad_clip
         self.logging_episodes = logging_episodes
         self.save_episodes = save_episodes
@@ -169,11 +174,17 @@ class Stage2FOMAMLTrainer:
             })
 
         momentum_beta = 0.5
+        is_full_maml = (self.maml_mode == "full")
+        inner_ce_start: Optional[float] = None
+        inner_ce_end: float = 0.0
+        gate_dyn_vals: List[float] = []
 
-        # Run streaming mini-batch inner steps with Solution 2 (SDPBackend.MATH on final step)
-        # and Solution 3 (Inner-Loop Momentum + Cosine Step Decay)
+        # Run streaming mini-batch inner steps
+        #   - 'fomaml': first-order detached steps 0..K-2, MATH SDPA + create_graph=True on final step only
+        #   - 'full':   true Full Second-Order MAML with MATH SDPA + create_graph=True on EVERY step
         for step_t in range(total_inner_steps):
             is_last_step = (step_t == total_inner_steps - 1)
+            retain_step_graph = is_full_maml or is_last_step
             if total_inner_steps > 1:
                 cos_decay = 0.35 + 0.65 * 0.5 * (1.0 + math.cos(math.pi * step_t / (total_inner_steps - 1)))
             else:
@@ -186,8 +197,9 @@ class Stage2FOMAMLTrainer:
             mb_labels = s_labels[c_start:c_end]
             ref_gates_list = ref_gates_cache[mb_idx]
 
-            # On the final step, re-attach meta-parameters via straight-through bridge
-            if is_last_step and step_t > 0:
+            # In FOMAML only, re-attach meta-parameters via straight-through bridge on the final step.
+            # In Full MAML, current_phi stays directly differentiable from step 0 through K-1.
+            if (not is_full_maml) and is_last_step and step_t > 0:
                 bridged_phi: List[Dict[str, torch.Tensor]] = []
                 ttt_i = 0
                 for layer in self.model.mole_layers:
@@ -206,8 +218,8 @@ class Stage2FOMAMLTrainer:
             # Apply current phi to model
             self.model.set_adapted_params(current_phi)
 
-            # Solution 2: Use MATH SDPA kernel on the final step so create_graph=True is supported
-            sdpa_ctx = _math_sdpa_context() if is_last_step else nullcontext()
+            # Use MATH SDPA kernel whenever create_graph=True so double-backward succeeds
+            sdpa_ctx = _math_sdpa_context() if retain_step_graph else nullcontext()
             with sdpa_ctx:
                 # Forward pass on support chunk mini-batch
                 s_out = self.model(
@@ -216,6 +228,11 @@ class Stage2FOMAMLTrainer:
                     labels=mb_labels,
                 )
                 s_ce_loss = s_out.loss
+                if s_ce_loss is not None:
+                    ce_val = float(s_ce_loss.detach().item())
+                    if inner_ce_start is None:
+                        inner_ce_start = ce_val
+                    inner_ce_end = ce_val
 
                 # Compute regularizers: Anchor-preserving KL divergence and Dynamic Subspace Orthogonality
                 total_inner_kl = torch.tensor(0.0, device=self.device)
@@ -245,8 +262,11 @@ class Stage2FOMAMLTrainer:
 
                     # Anchor-Preserving KL Trust Region over the N static experts
                     if l_idx < len(s_out.router_gates_list) and l_idx < len(ref_gates_list):
+                        g_layer = s_out.router_gates_list[l_idx]
+                        if g_layer.shape[-1] > layer.num_experts:
+                            gate_dyn_vals.append(float(g_layer[..., layer.num_experts].detach().mean().item()))
                         total_inner_kl = total_inner_kl + compute_kl_trust_region_loss(
-                            s_out.router_gates_list[l_idx],
+                            g_layer,
                             ref_gates_list[l_idx],
                             num_static_experts=layer.num_experts,
                         )
@@ -261,11 +281,10 @@ class Stage2FOMAMLTrainer:
                 num_ttt = max(1, ttt_idx)
                 inner_loss = s_ce_loss + (self.gamma_kl * total_inner_kl / num_ttt) + (self.gamma_ortho * total_inner_ortho / num_ttt)
 
-                # Retain graph on the final inner step under MATH SDPA so B_dyn^(k) carries write gradients
                 inner_grads = torch.autograd.grad(
                     inner_loss,
                     active_tensors,
-                    create_graph=is_last_step,
+                    create_graph=retain_step_graph,
                     allow_unused=True,
                 )
 
@@ -290,8 +309,15 @@ class Stage2FOMAMLTrainer:
                     g_norm = torch.norm(g_curr.detach(), p="fro") + 1e-6
                     v_prev = velocity_phi[ttt_idx][key]
 
-                    if is_last_step and key == "B_dyn":
-                        # Solution 2 + 3: Differentiable write update with momentum
+                    if is_full_maml:
+                        # True Full Second-Order MAML: keep p_curr, g_curr, and momentum v_live differentiable
+                        v_live = momentum_beta * v_prev + (1.0 - momentum_beta) * (g_curr / g_norm)
+                        v_live_norm = torch.norm(v_live.detach(), p="fro") + 1e-6
+                        v_step = torch.clamp(v_live / v_live_norm, -self.inner_grad_clip, self.inner_grad_clip)
+                        layer_phi_next[key] = p_curr - eta_curr * v_step
+                        velocity_phi[ttt_idx][key] = v_live
+                    elif is_last_step and key == "B_dyn":
+                        # FOMAML Solution 2 + 3: Differentiable write update on final step only
                         v_live = momentum_beta * v_prev + (1.0 - momentum_beta) * (g_curr / g_norm)
                         v_live_norm = torch.norm(v_live.detach(), p="fro") + 1e-6
                         layer_phi_next[key] = p_curr.detach() - eta_curr * (v_live / v_live_norm)
@@ -309,6 +335,12 @@ class Stage2FOMAMLTrainer:
 
             current_phi = next_phi
 
+        self._last_inner_stats = {
+            "inner_ce_start": inner_ce_start if inner_ce_start is not None else 0.0,
+            "inner_ce_end": inner_ce_end,
+            "mean_gate_dyn": sum(gate_dyn_vals) / max(1, len(gate_dyn_vals)),
+            "total_inner_steps": float(total_inner_steps),
+        }
         return current_phi
 
     def train_episode(self, episode: EpisodicTaskBatch) -> Dict[str, float]:
@@ -363,6 +395,9 @@ class Stage2FOMAMLTrainer:
             "ref_ce": ref_ce.item(),
             "outer_kl": outer_kl.item(),
             "outer_loss": outer_loss.item(),
+            "inner_ce_start": self._last_inner_stats.get("inner_ce_start", 0.0),
+            "inner_ce_end": self._last_inner_stats.get("inner_ce_end", 0.0),
+            "mean_gate_dyn": self._last_inner_stats.get("mean_gate_dyn", 0.0),
         }
 
     def train(self) -> Dict[str, Any]:
@@ -375,11 +410,17 @@ class Stage2FOMAMLTrainer:
         running_ref_ce = 0.0
         running_kl = 0.0
         running_loss = 0.0
+        running_in_start = 0.0
+        running_in_end = 0.0
+        running_gate_dyn = 0.0
 
         self.outer_optimizer.zero_grad()
         num_episodes = min(self.total_episodes, len(self.episodes))
 
-        print(f"[Stage 2 Trainer] Starting FOMAML meta-training for {num_episodes} episodes...")
+        print(
+            f"[Stage 2 Trainer] Starting {self.maml_mode.upper()} meta-training "
+            f"for {num_episodes} episodes (inner_chunk_bs={self.inner_chunk_batch_size})..."
+        )
 
         for ep_idx in range(1, num_episodes + 1):
             episode = self.episodes[ep_idx - 1]
@@ -389,6 +430,9 @@ class Stage2FOMAMLTrainer:
             running_ref_ce += metrics.get("ref_ce", metrics["outer_ce"])
             running_kl += metrics["outer_kl"]
             running_loss += metrics["outer_loss"]
+            running_in_start += metrics.get("inner_ce_start", 0.0)
+            running_in_end += metrics.get("inner_ce_end", 0.0)
+            running_gate_dyn += metrics.get("mean_gate_dyn", 0.0)
 
             # Meta-batch optimization step
             if ep_idx % self.meta_batch_size == 0 or ep_idx == num_episodes:
@@ -398,18 +442,27 @@ class Stage2FOMAMLTrainer:
                 self.outer_optimizer.zero_grad()
 
             if ep_idx % self.logging_episodes == 0 or ep_idx == num_episodes:
-                avg_ce = running_ce / self.logging_episodes
-                avg_ref_ce = running_ref_ce / self.logging_episodes
-                avg_kl = running_kl / self.logging_episodes
-                avg_loss = running_loss / self.logging_episodes
+                denom = self.logging_episodes if (ep_idx % self.logging_episodes == 0) else (ep_idx % self.logging_episodes)
+                avg_ce = running_ce / denom
+                avg_ref_ce = running_ref_ce / denom
+                avg_kl = running_kl / denom
+                avg_loss = running_loss / denom
+                avg_in_start = running_in_start / denom
+                avg_in_end = running_in_end / denom
+                avg_gate_dyn = running_gate_dyn / denom
                 mem_gain = avg_ref_ce - avg_ce
                 elapsed = time.time() - start_time
+                vram_str = ""
+                if torch.cuda.is_available() and self.device.type == "cuda":
+                    vram_gb = torch.cuda.max_memory_allocated(self.device) / (1024 ** 3)
+                    vram_str = f" | PeakVRAM: {vram_gb:.2f}GB"
 
                 print(
-                    f"Episode [{ep_idx:4d}/{num_episodes:4d}] | "
+                    f"Episode [{ep_idx:4d}/{num_episodes:4d}] ({self.maml_mode}) | "
                     f"Outer CE: {avg_ce:.4f} (Ref: {avg_ref_ce:.4f}, Gain: {mem_gain:+.4f}) | "
-                    f"Outer KL: {avg_kl:.4f} | "
-                    f"Total Outer: {avg_loss:.4f} | "
+                    f"InCLM: {avg_in_start:.2f}->{avg_in_end:.2f} | "
+                    f"g_dyn: {avg_gate_dyn:.3f} | "
+                    f"KL: {avg_kl:.4f}{vram_str} | "
                     f"Elapsed: {elapsed:.1f}s"
                 )
 
@@ -417,6 +470,9 @@ class Stage2FOMAMLTrainer:
                 running_ref_ce = 0.0
                 running_kl = 0.0
                 running_loss = 0.0
+                running_in_start = 0.0
+                running_in_end = 0.0
+                running_gate_dyn = 0.0
 
             if ep_idx % self.save_episodes == 0 or ep_idx == num_episodes:
                 ckpt_path = os.path.join(self.output_dir, f"episode_{ep_idx}")

@@ -617,22 +617,39 @@ def _load_hf_reading_qa_samples(
     return out
 
 
-def _wrap_with_distractors(samples: List[Dict[str, str]], seed: int = 77) -> List[Dict[str, str]]:
-    """Pads short synthetic premises with distractor prose so chunked CLM learns selective recall."""
+def _wrap_with_distractors(
+    samples: List[Dict[str, str]],
+    haystack_tokens: int = 512,
+    seed: int = 77,
+) -> List[Dict[str, str]]:
+    """
+    Embeds each synthetic needle premise at start/middle/end of a distractor prose haystack
+    of approximate token length `haystack_tokens`, so chunked CLM learns selective recall.
+    """
     rng = random.Random(seed)
+    depths = ["start", "middle", "end"]
+    target_words = max(80, int(haystack_tokens / 1.3))
     wrapped: List[Dict[str, str]] = []
-    for s in samples:
-        d1, d2 = rng.sample(_DISTRACTOR_PARAGRAPHS, 2)
-        pos = rng.choice(["start", "middle", "end"])
+    for idx, s in enumerate(samples):
+        paras: List[str] = []
+        word_count = 0
+        while word_count < target_words:
+            p = rng.choice(_DISTRACTOR_PARAGRAPHS)
+            paras.append(p)
+            word_count += len(p.split())
+        pos = depths[idx % len(depths)]
         if pos == "start":
-            long_premise = f"{s['premise']}\n\n{d1}\n\n{d2}"
+            insert_idx = min(1, len(paras))
         elif pos == "middle":
-            long_premise = f"{d1}\n\n{s['premise']}\n\n{d2}"
+            insert_idx = len(paras) // 2
         else:
-            long_premise = f"{d1}\n\n{d2}\n\n{s['premise']}"
+            insert_idx = max(0, len(paras) - 1)
+        paras.insert(insert_idx, s["premise"])
+        long_premise = "\n\n".join(paras)
         wrapped.append({
             **s,
             "premise": long_premise,
+            "task_name": f"{s.get('task_name', 'niah')}_{pos}",
         })
     return wrapped
 
@@ -646,11 +663,13 @@ def create_paradigm_a_episodic_loader(
     chunk_size: int = 256,
     chunk_stride: int = 192,
     max_chunks: int = 16,
+    haystack_tokens: int = 512,
 ) -> List[ParadigmAEpisode]:
     """
     Creates episodes for Paradigm A meta-training.
     Supports:
       - 'mixed' (default): blends HotpotQA + SQuAD + distractor-padded procedural memory episodes
+      - 'niah': multi-chunk Needle-in-a-Haystack episodes (disjoint entities, start/middle/end)
       - 'hotpotqa': multi-hop distractor QA from hotpotqa/hotpot_qa
       - 'squad': Wikipedia reading comprehension from rajpurkar/squad
       - 'synthetic': offline distractor-padded procedural episodes
@@ -659,7 +678,10 @@ def create_paradigm_a_episodic_loader(
     samples: List[Dict[str, str]] = []
     ds_spec = (dataset_name_or_path or "mixed").strip()
 
-    if ds_spec.lower() == "mixed":
+    if ds_spec.lower() == "niah":
+        proc = generate_procedural_memory_episodes(num_episodes=num_episodes)
+        samples.extend(_wrap_with_distractors(proc, haystack_tokens=haystack_tokens))
+    elif ds_spec.lower() == "mixed":
         for key, quota in [("hotpotqa", num_episodes // 2), ("squad", num_episodes // 3)]:
             try:
                 loaded = _load_hf_reading_qa_samples(key, max_samples=max(1, quota))
@@ -669,7 +691,7 @@ def create_paradigm_a_episodic_loader(
                 print(f"[Paradigm A Data] Note: Skipping {key} ({e}).")
         remaining = max(num_episodes // 4, num_episodes - len(samples))
         proc = generate_procedural_memory_episodes(num_episodes=remaining)
-        samples.extend(_wrap_with_distractors(proc) if support_mode == "chunked_clm" else proc)
+        samples.extend(_wrap_with_distractors(proc, haystack_tokens=haystack_tokens) if support_mode == "chunked_clm" else proc)
     elif ds_spec.lower() != "synthetic":
         try:
             loaded = _load_hf_reading_qa_samples(ds_spec, max_samples=num_episodes)
@@ -679,14 +701,15 @@ def create_paradigm_a_episodic_loader(
             print(f"[Paradigm A Data] Note: Falling back to distractor-padded procedural corpus ({e}).")
         if len(samples) < num_episodes:
             proc = generate_procedural_memory_episodes(num_episodes=num_episodes - len(samples))
-            samples.extend(_wrap_with_distractors(proc) if support_mode == "chunked_clm" else proc)
+            samples.extend(_wrap_with_distractors(proc, haystack_tokens=haystack_tokens) if support_mode == "chunked_clm" else proc)
     else:
         proc = generate_procedural_memory_episodes(num_episodes=num_episodes)
-        samples.extend(_wrap_with_distractors(proc) if support_mode == "chunked_clm" else proc)
+        samples.extend(_wrap_with_distractors(proc, haystack_tokens=haystack_tokens) if support_mode == "chunked_clm" else proc)
 
     print(
         f"[Paradigm A Data] Prepared {len(samples)} episodes "
-        f"(support_mode={support_mode}, chunk_size={chunk_size}, stride={chunk_stride})."
+        f"(dataset={ds_spec}, support_mode={support_mode}, chunk_size={chunk_size}, "
+        f"stride={chunk_stride}, haystack_tokens={haystack_tokens})."
     )
 
     random.Random(101).shuffle(samples)
