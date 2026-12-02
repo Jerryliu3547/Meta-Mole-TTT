@@ -5,6 +5,7 @@ model:
   name_or_path: "Qwen/Qwen2.5-0.5B-Instruct"
   num_experts: 6
   rank: 8
+  dyn_rank: 32
   alpha: 0.4
   router_temp: 1.0
   target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj"]
@@ -37,6 +38,9 @@ surgery:
 stage2:
   dataset_name_or_path: "mixed"
   maml_mode: "fomaml"
+  inner_opt: "adam"
+  accum_chunks: true
+  surprise_weighting: true
   support_mode: "chunked_clm"
   haystack_tokens: 512
   chunk_size: 256
@@ -59,15 +63,18 @@ stage2:
 
 inference:
   support_mode: "chunked_clm"
+  inner_opt: "adam"
+  accum_chunks: true
+  surprise_weighting: true
   chunk_size: 256
   chunk_stride: 192
   max_chunks: 32
   inner_chunk_batch_size: 2
-  inner_steps: 8
+  inner_steps: 12
   use_memory_eta_floor: false
   eval_suite: "hotpotqa"
-  eval_num_samples: 20
+  eval_num_samples: 18
   haystack_tokens: 1024
-  max_new_tokens: 64
+  max_new_tokens: 128
   temperature: 0.7
   top_p: 0.9

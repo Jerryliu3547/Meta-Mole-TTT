@@ -63,6 +63,7 @@ def build_model_and_tokenizer(cfg: Dict[str, Any], device: torch.device):
         target_modules=model_cfg.get("target_modules"),
         num_experts=model_cfg.get("num_experts", 6),
         rank=model_cfg.get("rank", 8),
+        dyn_rank=model_cfg.get("dyn_rank"),
         alpha=model_cfg.get("alpha", 0.4),
         router_temp=model_cfg.get("router_temp", 1.0),
         ttt_layer_indices=model_cfg.get("ttt_layer_indices", "upper_half"),
@@ -161,17 +162,15 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
     if os.path.exists(os.path.join(s2_out_dir, "meta_mole_weights.pt")):
         print(f"[Paradigm A] Resuming continuous meta-training from existing Stage 2 checkpoint: {s2_out_dir}...")
         mole_model.load_mole_weights(s2_out_dir, strict=False)
-        # Ensure step sizes are at least in the fast-weight memory regime if resuming from an older run
-        with torch.no_grad():
-            for l in mole_model.mole_layers:
-                if l.is_ttt_layer and l.raw_eta_B_dyn.item() < -2.5:
-                    l.raw_eta_B_dyn.fill_(-1.8)
     elif os.path.exists(os.path.join(surg_ckpt, "meta_mole_weights.pt")):
         print(f"[Paradigm A] Loading surgery checkpoint from {surg_ckpt}...")
         mole_model.load_mole_weights(surg_ckpt, strict=False)
 
     support_mode = s2_cfg.get("support_mode", "chunked_clm")
     maml_mode = s2_cfg.get("maml_mode", "fomaml")
+    inner_opt = s2_cfg.get("inner_opt", "adam")
+    accum_chunks = bool(s2_cfg.get("accum_chunks", True))
+    surprise_weighting = bool(s2_cfg.get("surprise_weighting", True))
     chunk_size = int(s2_cfg.get("chunk_size", 256))
     chunk_stride = int(s2_cfg.get("chunk_stride", 192))
     max_chunks = int(s2_cfg.get("max_chunks", 16))
@@ -204,6 +203,9 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
         total_episodes=s2_cfg.get("total_episodes", 200),
         inner_chunk_batch_size=inner_chunk_bs,
         maml_mode=maml_mode,
+        inner_opt=inner_opt,
+        accum_chunks=accum_chunks,
+        surprise_weighting=surprise_weighting,
         logging_episodes=s2_cfg.get("logging_episodes", 20),
         save_episodes=s2_cfg.get("save_episodes", 100),
         output_dir=s2_cfg.get("output_dir", "checkpoints/paradigm_a/stage2"),
@@ -216,17 +218,23 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
 def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = False):
     inf_cfg = cfg["inference"]
     suite = inf_cfg.get("eval_suite", "hotpotqa")
-    num_samples = int(inf_cfg.get("eval_num_samples", 20))
+    num_samples = int(inf_cfg.get("eval_num_samples", 18))
     haystack_tokens = int(inf_cfg.get("haystack_tokens", 1024))
     support_mode = inf_cfg.get("support_mode", "chunked_clm")
+    inner_opt = inf_cfg.get("inner_opt", "adam")
+    accum_chunks = bool(inf_cfg.get("accum_chunks", True))
+    surprise_weighting = bool(inf_cfg.get("surprise_weighting", True))
     chunk_size = int(inf_cfg.get("chunk_size", 256))
     chunk_stride = int(inf_cfg.get("chunk_stride", 192))
     max_chunks = int(inf_cfg.get("max_chunks", 32))
     inner_chunk_bs = int(inf_cfg.get("inner_chunk_batch_size", 2))
-    max_new_tokens = int(inf_cfg.get("max_new_tokens", 64))
+    max_new_tokens = int(inf_cfg.get("max_new_tokens", 128))
 
     print("=" * 75)
-    print(f"PARADIGM A - EVALUATION: Suite='{suite}' | Mode='{support_mode}'")
+    print(
+        f"PARADIGM A - EVALUATION: Suite='{suite}' | Mode='{support_mode}' | "
+        f"InnerOpt='{inner_opt}' (accum={accum_chunks}, dyn_rank={cfg['model'].get('dyn_rank', cfg['model'].get('rank', 8))})"
+    )
     print(f"Chunked CLM: chunk_size={chunk_size}, stride={chunk_stride}, max_chunks={max_chunks}")
     print("=" * 75)
 
@@ -244,12 +252,15 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
     engine = TTTInferenceEngine(
         model=mole_model,
         tokenizer=tokenizer,
-        inner_steps=inf_cfg.get("inner_steps", 8),
+        inner_steps=inf_cfg.get("inner_steps", 12),
         support_mode=support_mode,
         chunk_size=chunk_size,
         chunk_stride=chunk_stride,
         max_chunks=max_chunks,
         inner_chunk_batch_size=inner_chunk_bs,
+        inner_opt=inner_opt,
+        accum_chunks=accum_chunks,
+        surprise_weighting=surprise_weighting,
         use_memory_eta_floor=bool(inf_cfg.get("use_memory_eta_floor", False)),
         device=device,
     )
@@ -293,6 +304,7 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
             few_shot_demos=None,
             context_premise=None,
             max_new_tokens=max_new_tokens,
+            use_memory_system_prompt=True,
         ).strip().replace("\n", " ")
 
         # 2. Base Model (Full Context in Prompt — prompt-stuffing reference)
@@ -421,6 +433,19 @@ def main():
         help="Override inner_steps for both Stage 2 and inference",
     )
     parser.add_argument(
+        "--inner-opt",
+        type=str,
+        default=None,
+        choices=["adam", "sgd"],
+        help="Override inner-loop optimizer ('adam' vs 'sgd')",
+    )
+    parser.add_argument(
+        "--dyn-rank",
+        type=int,
+        default=None,
+        help="Override decoupled dynamic scratchpad rank (e.g. 32)",
+    )
+    parser.add_argument(
         "--suite",
         type=str,
         default=None,
@@ -454,6 +479,11 @@ def main():
     if args.inner_steps is not None:
         cfg["stage2"]["inner_steps"] = args.inner_steps
         cfg["inference"]["inner_steps"] = args.inner_steps
+    if args.inner_opt is not None:
+        cfg["stage2"]["inner_opt"] = args.inner_opt
+        cfg["inference"]["inner_opt"] = args.inner_opt
+    if args.dyn_rank is not None:
+        cfg["model"]["dyn_rank"] = args.dyn_rank
     if args.suite is not None:
         cfg["inference"]["eval_suite"] = args.suite
     if args.num_samples is not None:

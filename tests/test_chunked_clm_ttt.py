@@ -7,6 +7,7 @@ Unit tests for Paradigm A Chunked CLM Test-Time Training:
   5. TTTInferenceEngine stateless reset after chunked CLM adaptation.
 """
 
+import tempfile
 from types import SimpleNamespace
 from typing import List
 
@@ -19,6 +20,7 @@ from src.data.paradigm_a_datamodule import (
     ParadigmADataset,
     create_paradigm_a_episodic_loader,
     format_chunked_clm_support_batch,
+    generate_procedural_memory_episodes,
 )
 from src.models.model_wrapper import MetaMoLEModel
 from src.trainers.stage2_fomaml_trainer import Stage2FOMAMLTrainer
@@ -264,6 +266,7 @@ def test_full_maml_receives_gradients_from_first_chunk_and_niah_loader():
             total_episodes=1,
             inner_chunk_batch_size=1,
             maml_mode="full",
+            accum_chunks=False,
         )
         metrics = trainer.train_episode(ep)
         assert "inner_ce_start" in metrics and "mean_gate_dyn" in metrics
@@ -280,3 +283,110 @@ def test_full_maml_receives_gradients_from_first_chunk_and_niah_loader():
     g2 = _run_full_maml_grad(" ".join(f"needle_b_{i}" for i in range(12)))
     assert g1.norm().item() > 0
     assert (g1 - g2).norm().item() > 0, "Full MAML router_weight grad must depend on Chunk 0!"
+
+
+def test_niah_latin_square_and_hash_cot_metrics():
+    """
+    Verifies:
+      1. 18-item NIAH covers all 6 tasks x 3 depths (18 unique (task, depth) pairs).
+      2. Step-by-step CoT ending in `#### 23` scores EM=1.0, F1=1.0.
+      3. `proc_math` retains CoT `#### <num>` while factual lookups have exact entity targets.
+    """
+    items = load_paradigm_a_benchmark(suite="niah", num_samples=18, haystack_tokens=512, seed=42)
+    assert len(items) == 18
+    pairs = set()
+    for it in items:
+        parts = it.task_name.split("_")
+        depth = parts[1]
+        base_task = "_".join(parts[4:])
+        pairs.add((base_task, depth))
+    assert len(pairs) == 18, f"Expected full 6x3=18 factorial grid, got {len(pairs)}"
+
+    cot_metrics = compute_qa_metrics("5 * $3 = $15. 1 * $8 = $8. Total = 23. #### 23", "23")
+    assert cot_metrics["em"] == 1.0 and cot_metrics["f1"] == 1.0 and cot_metrics["substring"] == 1.0
+
+    proc_eps = generate_procedural_memory_episodes(num_episodes=6, seed=11)
+    assert "####" in proc_eps[0]["answer"], "proc_math must preserve step-by-step CoT + ####"
+    for lookup_ep in proc_eps[1:]:
+        assert len(lookup_ep["answer"].split()) <= 2, f"Expected concise entity target, got: {lookup_ep['answer']}"
+
+
+def test_decoupled_dyn_rank_and_accum_adam_chunk0_grads():
+    """
+    Verifies:
+      1. Stage 1 checkpoint (rank=4) loads cleanly into Stage 2 model with dyn_rank=16.
+      2. FOMAML + accum_chunks=True + inner_opt='adam' strictly lowers full-document CLM loss
+         across epochs AND propagates outer meta-gradients from Chunk 0 at O(M) graph memory.
+    """
+    tok = _DummyTokenizer()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        torch.manual_seed(7)
+        base_s1 = _TinyCausalLM(vocab_size=256, d_model=32, num_layers=2)
+        mole_s1 = MetaMoLEModel(
+            base_model=base_s1,
+            target_modules=["q_proj", "v_proj", "o_proj"],
+            num_experts=3,
+            rank=4,
+            alpha=0.4,
+            ttt_layer_indices="upper_half",
+        )
+        mole_s1.save_mole_weights(tmpdir)
+
+        def _run_fomaml_accum(chunk0_text: str):
+            torch.manual_seed(7)
+            base_s2 = _TinyCausalLM(vocab_size=256, d_model=32, num_layers=2)
+            mole_s2 = MetaMoLEModel(
+                base_model=base_s2,
+                target_modules=["q_proj", "v_proj", "o_proj"],
+                num_experts=3,
+                rank=4,
+                dyn_rank=16,
+                alpha=0.4,
+                ttt_layer_indices="upper_half",
+            )
+            # Must not fail on A_dyn/B_dyn shape mismatch (4 vs 16)
+            mole_s2.load_mole_weights(tmpdir, strict=False)
+            mole_s2.expand_for_stage2_surgery(freeze_static_experts=True, scratchpad_bias_init=0.8)
+
+            distractor = " ".join(f"filler_{i}" for i in range(24))
+            premise = f"{chunk0_text} {distractor}"
+            ds = ParadigmADataset(
+                samples=[{"premise": premise, "question": "What is key?", "answer": "target", "task_name": "a0"}],
+                tokenizer=tok,
+                max_length=64,
+                support_mode="chunked_clm",
+                chunk_size=12,
+                chunk_stride=12,
+                max_chunks=3,
+            )
+            ep = ds[0]
+            assert ep.support_batch["input_ids"].shape[0] == 3
+
+            trainer = Stage2FOMAMLTrainer(
+                model=mole_s2,
+                episodes=[ep],
+                inner_steps=4,
+                meta_batch_size=1,
+                total_episodes=1,
+                inner_chunk_batch_size=1,
+                maml_mode="fomaml",
+                inner_opt="adam",
+                accum_chunks=True,
+                surprise_weighting=True,
+            )
+            metrics = trainer.train_episode(ep)
+            assert metrics["inner_ce_end"] < metrics["inner_ce_start"], (
+                f"Expected full-doc CLM loss to drop: {metrics['inner_ce_start']} -> {metrics['inner_ce_end']}"
+            )
+            ttt_layers = [l for l in mole_s2.mole_layers if l.is_ttt_layer]
+            for l in ttt_layers:
+                assert l.A_dyn.shape[0] == 16 and l.B_dyn.shape[1] == 16
+                assert l.router_weight.grad is not None and torch.isfinite(l.router_weight.grad).all()
+                assert l.A_dyn.grad is not None and l.A_dyn.grad.norm().item() > 0
+                assert l.raw_eta_B_dyn.grad is not None and torch.isfinite(l.raw_eta_B_dyn.grad).all()
+            return ttt_layers[0].router_weight.grad.detach().clone()
+
+        ga = _run_fomaml_accum(" ".join(f"alpha_tok_{i}" for i in range(12)))
+        gb = _run_fomaml_accum(" ".join(f"beta_tok_{i}" for i in range(12)))
+        assert (ga - gb).norm().item() > 0, "FOMAML + accum_chunks must receive Chunk 0 gradients!"

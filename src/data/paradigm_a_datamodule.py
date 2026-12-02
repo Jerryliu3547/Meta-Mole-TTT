@@ -18,7 +18,13 @@ import torch
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizer
 
+from .benchmarks import format_concise_query
 from .stage1_datamodule import pad_collate_fn
+
+MEMORY_RECALL_SYSTEM_PROMPT = (
+    "Answer directly and concisely from your internal knowledge. "
+    "Never state that you lack context or information."
+)
 
 
 @dataclass
@@ -407,18 +413,18 @@ def generate_procedural_memory_episodes(num_episodes: int = 800, seed: int = 42)
             episodes.append({"premise": premise, "question": question, "answer": answer, "task_name": f"proc_math_{idx}"})
 
         elif kind == 1:
-            # 2. Employee location lookup
+            # 2. Employee location lookup (exact entity target -> 100% recall signal)
             p_names = rng.sample(names_pool, 4)
             p_cities = rng.sample(cities_pool, 4)
             clauses = [f"{n} is stationed in {c}." for n, c in zip(p_names, p_cities)]
             premise = "Employee directory: " + " ".join(clauses)
             target_i = rng.randint(0, 3)
             question = f"Which city is {p_names[target_i]} stationed in?"
-            answer = f"{p_names[target_i]} is stationed in {p_cities[target_i]}."
+            answer = f"{p_cities[target_i]}"
             episodes.append({"premise": premise, "question": question, "answer": answer, "task_name": f"proc_loc_{idx}"})
 
         elif kind == 2:
-            # 3. Project code lookup
+            # 3. Project code lookup (exact code target)
             p_projs = rng.sample(projects_pool, 3)
             p_codes = [str(rng.randint(1100, 9899)) for _ in range(3)]
             clauses = [f"Project {pr} has code {cd}." for pr, cd in zip(p_projs, p_codes)]
@@ -429,18 +435,18 @@ def generate_procedural_memory_episodes(num_episodes: int = 800, seed: int = 42)
             episodes.append({"premise": premise, "question": question, "answer": answer, "task_name": f"proc_code_{idx}"})
 
         elif kind == 3:
-            # 4. Guard rules lookup
+            # 4. Guard rules lookup (exact color entity target)
             p_roles = rng.sample(roles_pool, 3)
             p_colors = rng.sample(colors_pool, 3)
             clauses = [f"All {rl} must wear {cl} armor." for rl, cl in zip(p_roles, p_colors)]
             premise = "Rules of the royal guard: " + " ".join(clauses)
             target_i = rng.randint(0, 2)
             question = f"What color armor do {p_roles[target_i]} wear?"
-            answer = f"{p_roles[target_i].capitalize()} wear {p_colors[target_i]} armor."
+            answer = f"{p_colors[target_i]}"
             episodes.append({"premise": premise, "question": question, "answer": answer, "task_name": f"proc_rule_{idx}"})
 
         elif kind == 4:
-            # 5. Flight schedule lookup
+            # 5. Flight schedule lookup (exact departure time target)
             p_flights = rng.sample(flights_pool, 3)
             p_cities = rng.sample(cities_pool, 3)
             p_times = rng.sample(times_pool, 3)
@@ -448,18 +454,18 @@ def generate_procedural_memory_episodes(num_episodes: int = 800, seed: int = 42)
             premise = "Flight schedule: " + " ".join(clauses)
             target_i = rng.randint(0, 2)
             question = f"What time does Flight {p_flights[target_i]} depart?"
-            answer = f"Flight {p_flights[target_i]} departs to {p_cities[target_i]} at {p_times[target_i]}."
+            answer = f"{p_times[target_i]}"
             episodes.append({"premise": premise, "question": question, "answer": answer, "task_name": f"proc_flight_{idx}"})
 
         else:
-            # 6. Medical allergy lookup
+            # 6. Medical allergy lookup (exact medication entity target)
             p_names = rng.sample(names_pool, 3)
             p_meds = rng.sample(meds_pool, 3)
             clauses = [f"Patient {nm} has allergy to {md}." for nm, md in zip(p_names, p_meds)]
             premise = "Medical records: " + " ".join(clauses)
             target_i = rng.randint(0, 2)
             question = f"What medication is Patient {p_names[target_i]} allergic to?"
-            answer = f"Patient {p_names[target_i]} is allergic to {p_meds[target_i]}."
+            answer = f"{p_meds[target_i]}"
             episodes.append({"premise": premise, "question": question, "answer": answer, "task_name": f"proc_med_{idx}"})
 
     return episodes
@@ -512,8 +518,12 @@ class ParadigmADataset(Dataset):
             max_chunks=self.max_chunks,
         )
 
-        # 2. Query batch: Isolated Question (WITHOUT premise in prompt)
-        q_prompt = f"<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n"
+        # 2. Query batch: Isolated Question (WITHOUT premise in prompt) + anti-refusal system header
+        formatted_q = format_concise_query(question)
+        q_prompt = (
+            f"<|im_start|>system\n{MEMORY_RECALL_SYSTEM_PROMPT}<|im_end|>\n"
+            f"<|im_start|>user\n{formatted_q}<|im_end|>\n<|im_start|>assistant\n"
+        )
         q_full = q_prompt + f"{answer}<|im_end|>"
 
         q_p_ids = self.tokenizer.encode(q_prompt, add_special_tokens=False)
@@ -637,7 +647,8 @@ def _wrap_with_distractors(
             p = rng.choice(_DISTRACTOR_PARAGRAPHS)
             paras.append(p)
             word_count += len(p.split())
-        pos = depths[idx % len(depths)]
+        # Latin-square depth assignment so `idx % 6` (task kind) is orthogonal to depth
+        pos = depths[(idx + (idx // 6)) % len(depths)]
         if pos == "start":
             insert_idx = min(1, len(paras))
         elif pos == "middle":

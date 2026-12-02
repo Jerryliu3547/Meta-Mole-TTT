@@ -117,8 +117,8 @@ def compute_dynamic_orthogonality_loss(
     norms = torch.norm(A_static, p="fro", dim=(1, 2), keepdim=True) + eps
     A_hat = A_static / norms  # [N, r, d_in]
 
-    # cross[i] = A_dyn @ A_hat[i].T -> shape [N, r, r]
-    cross = torch.einsum("rd,nid->nir", A_dyn, A_hat)
+    # cross[i] = A_dyn @ A_hat[i].T -> shape [N, r_static, r_dyn]
+    cross = torch.einsum("qd,nid->niq", A_dyn, A_hat)
     return torch.sum(cross**2)
 
 
@@ -159,3 +159,36 @@ def compute_expert_entropy(gates: torch.Tensor, eps: float = 1e-12) -> torch.Ten
     """
     P = gates.reshape(-1, gates.shape[-1]).mean(dim=0).clamp(min=eps)
     return -torch.sum(P * torch.log(P))
+
+
+def compute_surprise_weighted_clm_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    min_weight: float = 0.5,
+    max_weight: float = 3.0,
+) -> torch.Tensor:
+    """
+    Domain-agnostic surprise-weighted Causal Language Modeling (CLM) loss.
+    Up-weights high-NLL tokens (novel entities, numbers, rare facts) up to `max_weight`
+    relative to predictable filler tokens (`min_weight`), using detached weights so the
+    mean weight equals 1.0 and gradient scale stays well-behaved.
+    """
+    shift_logits = logits[..., :-1, :].contiguous()
+    shift_labels = labels[..., 1:].contiguous()
+    flat_labels = shift_labels.view(-1)
+    valid_mask = flat_labels != -100
+    if not valid_mask.any():
+        return logits.sum() * 0.0
+
+    per_tok_nll = F.cross_entropy(
+        shift_logits.view(-1, shift_logits.size(-1)),
+        flat_labels,
+        ignore_index=-100,
+        reduction="none",
+    )
+    valid_nll = per_tok_nll[valid_mask]
+    with torch.no_grad():
+        mean_nll = valid_nll.mean().clamp(min=1e-4)
+        raw_w = torch.clamp(valid_nll / mean_nll, min=min_weight, max=max_weight)
+        weights = raw_w / raw_w.mean().clamp(min=1e-6)
+    return (valid_nll * weights).mean()

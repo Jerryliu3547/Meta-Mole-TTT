@@ -20,6 +20,7 @@ from ..models.model_wrapper import MetaMoLEModel
 from ..models.regularizers import (
     compute_dynamic_orthogonality_loss,
     compute_kl_trust_region_loss,
+    compute_surprise_weighted_clm_loss,
 )
 
 
@@ -62,6 +63,9 @@ class Stage2FOMAMLTrainer:
         total_episodes: int = 1000,
         inner_chunk_batch_size: int = 2,
         maml_mode: str = "fomaml",
+        inner_opt: str = "adam",
+        accum_chunks: bool = True,
+        surprise_weighting: bool = True,
         inner_grad_clip: float = 1.0,
         outer_grad_clip: float = 1.0,
         logging_episodes: int = 10,
@@ -81,6 +85,11 @@ class Stage2FOMAMLTrainer:
         self.maml_mode = (maml_mode or "fomaml").strip().lower()
         if self.maml_mode not in ("fomaml", "full"):
             raise ValueError(f"Unsupported maml_mode='{maml_mode}'. Choose 'fomaml' or 'full'.")
+        self.inner_opt = (inner_opt or "adam").strip().lower()
+        if self.inner_opt not in ("adam", "sgd"):
+            raise ValueError(f"Unsupported inner_opt='{inner_opt}'. Choose 'adam' or 'sgd'.")
+        self.accum_chunks = bool(accum_chunks)
+        self.surprise_weighting = bool(surprise_weighting)
         self.inner_grad_clip = inner_grad_clip
         self._last_inner_stats: Dict[str, float] = {}
         self.outer_grad_clip = outer_grad_clip
@@ -141,7 +150,7 @@ class Stage2FOMAMLTrainer:
             for start in range(0, num_chunks, chunk_bs)
         ]
         num_mini_batches = len(chunk_slices)
-        total_inner_steps = max(self.inner_steps, num_mini_batches)
+        total_inner_steps = self.inner_steps if self.accum_chunks else max(self.inner_steps, num_mini_batches)
 
         # Step 0: Record reference routing distribution per chunk mini-batch (constant VRAM)
         ref_gates_cache: Dict[int, List[torch.Tensor]] = {}
@@ -154,9 +163,10 @@ class Stage2FOMAMLTrainer:
                 )
                 ref_gates_cache[mb_idx] = [g.detach() for g in ref_output.router_gates_list]
 
-        # Initialize current state phi^(0) and Solution 3 inner-loop momentum buffers
+        # Initialize current state phi^(0) and inner optimizer moment buffers
         current_phi: List[Dict[str, torch.Tensor]] = []
-        velocity_phi: List[Dict[str, torch.Tensor]] = []
+        m_phi: List[Dict[str, torch.Tensor]] = []
+        v_phi: List[Dict[str, torch.Tensor]] = []
         for layer in self.model.mole_layers:
             if not layer.is_ttt_layer:
                 continue
@@ -166,22 +176,26 @@ class Stage2FOMAMLTrainer:
                 "A_dyn": layer.A_dyn,
                 "B_dyn": torch.zeros_like(layer.B_dyn).requires_grad_(True),  # B_dyn^(0) = 0
             })
-            velocity_phi.append({
+            m_phi.append({
+                "router_weight": torch.zeros_like(layer.router_weight),
+                "router_bias": torch.zeros_like(layer.router_bias),
+                "A_dyn": torch.zeros_like(layer.A_dyn),
+                "B_dyn": torch.zeros_like(layer.B_dyn),
+            })
+            v_phi.append({
                 "router_weight": torch.zeros_like(layer.router_weight),
                 "router_bias": torch.zeros_like(layer.router_bias),
                 "A_dyn": torch.zeros_like(layer.A_dyn),
                 "B_dyn": torch.zeros_like(layer.B_dyn),
             })
 
-        momentum_beta = 0.5
+        beta1 = 0.6 if self.inner_opt == "adam" else 0.5
+        beta2 = 0.98
         is_full_maml = (self.maml_mode == "full")
         inner_ce_start: Optional[float] = None
         inner_ce_end: float = 0.0
         gate_dyn_vals: List[float] = []
 
-        # Run streaming mini-batch inner steps
-        #   - 'fomaml': first-order detached steps 0..K-2, MATH SDPA + create_graph=True on final step only
-        #   - 'full':   true Full Second-Order MAML with MATH SDPA + create_graph=True on EVERY step
         for step_t in range(total_inner_steps):
             is_last_step = (step_t == total_inner_steps - 1)
             retain_step_graph = is_full_maml or is_last_step
@@ -190,15 +204,7 @@ class Stage2FOMAMLTrainer:
             else:
                 cos_decay = 1.0
 
-            mb_idx = step_t % num_mini_batches
-            c_start, c_end = chunk_slices[mb_idx]
-            mb_input_ids = s_input_ids[c_start:c_end]
-            mb_mask = s_mask[c_start:c_end]
-            mb_labels = s_labels[c_start:c_end]
-            ref_gates_list = ref_gates_cache[mb_idx]
-
             # In FOMAML only, re-attach meta-parameters via straight-through bridge on the final step.
-            # In Full MAML, current_phi stays directly differentiable from step 0 through K-1.
             if (not is_full_maml) and is_last_step and step_t > 0:
                 bridged_phi: List[Dict[str, torch.Tensor]] = []
                 ttt_i = 0
@@ -215,82 +221,98 @@ class Stage2FOMAMLTrainer:
                     ttt_i += 1
                 current_phi = bridged_phi
 
-            # Apply current phi to model
             self.model.set_adapted_params(current_phi)
 
-            # Use MATH SDPA kernel whenever create_graph=True so double-backward succeeds
+            active_tensors: List[torch.Tensor] = []
+            active_etas: List[torch.Tensor] = []
+            ttt_idx = 0
+            for layer in self.model.mole_layers:
+                if not layer.is_ttt_layer:
+                    continue
+                curr_layer_phi = current_phi[ttt_idx]
+                active_tensors.extend([
+                    curr_layer_phi["router_weight"],
+                    curr_layer_phi["router_bias"],
+                    curr_layer_phi["A_dyn"],
+                    curr_layer_phi["B_dyn"],
+                ])
+                active_etas.extend([
+                    F.softplus(layer.raw_eta_gate) * cos_decay,
+                    F.softplus(layer.raw_eta_gate) * cos_decay,
+                    F.softplus(layer.raw_eta_A_dyn) * cos_decay,
+                    F.softplus(layer.raw_eta_B_dyn) * cos_decay,
+                ])
+                ttt_idx += 1
+
+            num_ttt = max(1, ttt_idx)
+            mb_indices = list(range(num_mini_batches)) if self.accum_chunks else [step_t % num_mini_batches]
+            denom_mb = float(len(mb_indices))
+            accum_grads: List[Optional[torch.Tensor]] = [None] * len(active_tensors)
+            step_ce_sum = 0.0
+
             sdpa_ctx = _math_sdpa_context() if retain_step_graph else nullcontext()
             with sdpa_ctx:
-                # Forward pass on support chunk mini-batch
-                s_out = self.model(
-                    input_ids=mb_input_ids,
-                    attention_mask=mb_mask,
-                    labels=mb_labels,
-                )
-                s_ce_loss = s_out.loss
-                if s_ce_loss is not None:
-                    ce_val = float(s_ce_loss.detach().item())
-                    if inner_ce_start is None:
-                        inner_ce_start = ce_val
-                    inner_ce_end = ce_val
+                for mb_idx in mb_indices:
+                    c_start, c_end = chunk_slices[mb_idx]
+                    mb_input_ids = s_input_ids[c_start:c_end]
+                    mb_mask = s_mask[c_start:c_end]
+                    mb_labels = s_labels[c_start:c_end]
+                    ref_gates_list = ref_gates_cache[mb_idx]
 
-                # Compute regularizers: Anchor-preserving KL divergence and Dynamic Subspace Orthogonality
-                total_inner_kl = torch.tensor(0.0, device=self.device)
-                total_inner_ortho = torch.tensor(0.0, device=self.device)
+                    if self.surprise_weighting:
+                        s_out = self.model(input_ids=mb_input_ids, attention_mask=mb_mask)
+                        s_ce_loss = compute_surprise_weighted_clm_loss(s_out.logits, mb_labels)
+                    else:
+                        s_out = self.model(input_ids=mb_input_ids, attention_mask=mb_mask, labels=mb_labels)
+                        s_ce_loss = s_out.loss
 
-                ttt_idx = 0
-                active_tensors: List[torch.Tensor] = []
-                active_etas: List[torch.Tensor] = []
+                    step_ce_sum += float(s_ce_loss.detach().item())
 
-                for l_idx, layer in enumerate(self.model.mole_layers):
-                    if not layer.is_ttt_layer:
-                        continue
-
-                    curr_layer_phi = current_phi[ttt_idx]
-                    r_w = curr_layer_phi["router_weight"]
-                    r_b = curr_layer_phi["router_bias"]
-                    a_d = curr_layer_phi["A_dyn"]
-                    b_d = curr_layer_phi["B_dyn"]
-
-                    active_tensors.extend([r_w, r_b, a_d, b_d])
-                    active_etas.extend([
-                        F.softplus(layer.raw_eta_gate) * cos_decay,
-                        F.softplus(layer.raw_eta_gate) * cos_decay,
-                        F.softplus(layer.raw_eta_A_dyn) * cos_decay,
-                        F.softplus(layer.raw_eta_B_dyn) * cos_decay,
-                    ])
-
-                    # Anchor-Preserving KL Trust Region over the N static experts
-                    if l_idx < len(s_out.router_gates_list) and l_idx < len(ref_gates_list):
-                        g_layer = s_out.router_gates_list[l_idx]
-                        if g_layer.shape[-1] > layer.num_experts:
-                            gate_dyn_vals.append(float(g_layer[..., layer.num_experts].detach().mean().item()))
-                        total_inner_kl = total_inner_kl + compute_kl_trust_region_loss(
-                            g_layer,
-                            ref_gates_list[l_idx],
-                            num_static_experts=layer.num_experts,
+                    total_inner_kl = torch.tensor(0.0, device=self.device)
+                    total_inner_ortho = torch.tensor(0.0, device=self.device)
+                    t_i = 0
+                    for l_idx, layer in enumerate(self.model.mole_layers):
+                        if not layer.is_ttt_layer:
+                            continue
+                        a_d = current_phi[t_i]["A_dyn"]
+                        if l_idx < len(s_out.router_gates_list) and l_idx < len(ref_gates_list):
+                            g_layer = s_out.router_gates_list[l_idx]
+                            if g_layer.shape[-1] > layer.num_experts:
+                                gate_dyn_vals.append(float(g_layer[..., layer.num_experts].detach().mean().item()))
+                            total_inner_kl = total_inner_kl + compute_kl_trust_region_loss(
+                                g_layer,
+                                ref_gates_list[l_idx],
+                                num_static_experts=layer.num_experts,
+                            )
+                        total_inner_ortho = total_inner_ortho + compute_dynamic_orthogonality_loss(
+                            a_d, layer.A_static
                         )
+                        t_i += 1
 
-                    # Dynamic Orthogonality constraint
-                    total_inner_ortho = total_inner_ortho + compute_dynamic_orthogonality_loss(
-                        a_d, layer.A_static
+                    mb_loss = (
+                        s_ce_loss
+                        + (self.gamma_kl * total_inner_kl / num_ttt)
+                        + (self.gamma_ortho * total_inner_ortho / num_ttt)
+                    ) / denom_mb
+
+                    mb_grads = torch.autograd.grad(
+                        mb_loss,
+                        active_tensors,
+                        create_graph=retain_step_graph,
+                        allow_unused=True,
                     )
+                    for g_i, g_val in enumerate(mb_grads):
+                        if g_val is not None:
+                            g_to_add = g_val if retain_step_graph else g_val.detach()
+                            accum_grads[g_i] = g_to_add if accum_grads[g_i] is None else (accum_grads[g_i] + g_to_add)
 
-                    ttt_idx += 1
-
-                num_ttt = max(1, ttt_idx)
-                inner_loss = s_ce_loss + (self.gamma_kl * total_inner_kl / num_ttt) + (self.gamma_ortho * total_inner_ortho / num_ttt)
-
-                inner_grads = torch.autograd.grad(
-                    inner_loss,
-                    active_tensors,
-                    create_graph=retain_step_graph,
-                    allow_unused=True,
-                )
+            mean_step_ce = step_ce_sum / denom_mb
+            if inner_ce_start is None:
+                inner_ce_start = mean_step_ce
+            inner_ce_end = mean_step_ce
 
             next_phi: List[Dict[str, torch.Tensor]] = []
             tensor_ptr = 0
-
             ttt_idx = 0
             for layer in self.model.mole_layers:
                 if not layer.is_ttt_layer:
@@ -300,35 +322,56 @@ class Stage2FOMAMLTrainer:
                 for key in ["router_weight", "router_bias", "A_dyn", "B_dyn"]:
                     p_curr = active_tensors[tensor_ptr]
                     eta_curr = active_etas[tensor_ptr]
-                    g_curr = inner_grads[tensor_ptr]
+                    g_curr = accum_grads[tensor_ptr]
                     tensor_ptr += 1
 
                     if g_curr is None:
                         g_curr = torch.zeros_like(p_curr)
 
-                    g_norm = torch.norm(g_curr.detach(), p="fro") + 1e-6
-                    v_prev = velocity_phi[ttt_idx][key]
+                    m_prev = m_phi[ttt_idx][key]
+                    v_prev = v_phi[ttt_idx][key]
 
-                    if is_full_maml:
-                        # True Full Second-Order MAML: keep p_curr, g_curr, and momentum v_live differentiable
-                        v_live = momentum_beta * v_prev + (1.0 - momentum_beta) * (g_curr / g_norm)
-                        v_live_norm = torch.norm(v_live.detach(), p="fro") + 1e-6
-                        v_step = torch.clamp(v_live / v_live_norm, -self.inner_grad_clip, self.inner_grad_clip)
-                        layer_phi_next[key] = p_curr - eta_curr * v_step
-                        velocity_phi[ttt_idx][key] = v_live
-                    elif is_last_step and key == "B_dyn":
-                        # FOMAML Solution 2 + 3: Differentiable write update on final step only
-                        v_live = momentum_beta * v_prev + (1.0 - momentum_beta) * (g_curr / g_norm)
-                        v_live_norm = torch.norm(v_live.detach(), p="fro") + 1e-6
-                        layer_phi_next[key] = p_curr.detach() - eta_curr * (v_live / v_live_norm)
-                        velocity_phi[ttt_idx][key] = v_live.detach()
+                    if self.inner_opt == "adam":
+                        g_in = g_curr if retain_step_graph else g_curr.detach()
+                        m_next = beta1 * m_prev + (1.0 - beta1) * g_in
+                        v_next = beta2 * v_prev + (1.0 - beta2) * (g_curr.detach() ** 2)
+                        m_hat = m_next / (1.0 - (beta1 ** (step_t + 1)))
+                        v_hat = v_next / (1.0 - (beta2 ** (step_t + 1)))
+                        raw_adam = m_hat / (torch.sqrt(v_hat) + 1e-6)
+                        # Frobenius-match to unit norm 1.0 so softplus(raw_eta) is 100% scale-safe
+                        adam_norm = torch.norm(raw_adam.detach(), p="fro") + 1e-6
+                        step_dir = raw_adam / adam_norm
+
+                        m_phi[ttt_idx][key] = m_next if is_full_maml else m_next.detach()
+                        v_phi[ttt_idx][key] = v_next.detach()
+
+                        if is_full_maml:
+                            layer_phi_next[key] = p_curr - eta_curr * step_dir
+                        elif is_last_step:
+                            base_p = p_curr.detach() if key == "B_dyn" else p_curr
+                            layer_phi_next[key] = base_p - eta_curr * step_dir
+                        else:
+                            layer_phi_next[key] = (p_curr - eta_curr * step_dir.detach())
                     else:
-                        g_unit = g_curr.detach() / g_norm
-                        v_next = momentum_beta * v_prev + (1.0 - momentum_beta) * g_unit
-                        v_next_norm = torch.norm(v_next, p="fro") + 1e-6
-                        v_normalized = torch.clamp(v_next / v_next_norm, -self.inner_grad_clip, self.inner_grad_clip)
-                        velocity_phi[ttt_idx][key] = v_next.detach()
-                        layer_phi_next[key] = p_curr - eta_curr * v_normalized
+                        g_norm = torch.norm(g_curr.detach(), p="fro") + 1e-6
+                        if is_full_maml:
+                            v_live = beta1 * m_prev + (1.0 - beta1) * (g_curr / g_norm)
+                            v_live_norm = torch.norm(v_live.detach(), p="fro") + 1e-6
+                            v_step = torch.clamp(v_live / v_live_norm, -self.inner_grad_clip, self.inner_grad_clip)
+                            layer_phi_next[key] = p_curr - eta_curr * v_step
+                            m_phi[ttt_idx][key] = v_live
+                        elif is_last_step and key == "B_dyn":
+                            v_live = beta1 * m_prev + (1.0 - beta1) * (g_curr / g_norm)
+                            v_live_norm = torch.norm(v_live.detach(), p="fro") + 1e-6
+                            layer_phi_next[key] = p_curr.detach() - eta_curr * (v_live / v_live_norm)
+                            m_phi[ttt_idx][key] = v_live.detach()
+                        else:
+                            g_unit = g_curr.detach() / g_norm
+                            v_next = beta1 * m_prev + (1.0 - beta1) * g_unit
+                            v_next_norm = torch.norm(v_next, p="fro") + 1e-6
+                            v_normalized = torch.clamp(v_next / v_next_norm, -self.inner_grad_clip, self.inner_grad_clip)
+                            m_phi[ttt_idx][key] = v_next.detach()
+                            layer_phi_next[key] = p_curr - eta_curr * v_normalized
 
                 next_phi.append(layer_phi_next)
                 ttt_idx += 1

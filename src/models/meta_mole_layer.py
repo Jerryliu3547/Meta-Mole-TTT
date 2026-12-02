@@ -45,12 +45,14 @@ class MetaMoLELinear(nn.Module):
         alpha: float = 16.0,
         router_temp: float = 1.0,
         is_ttt_layer: bool = True,
+        dyn_rank: Optional[int] = None,
     ):
         super().__init__()
         self.in_features = base_layer.in_features
         self.out_features = base_layer.out_features
         self.num_experts = num_experts
         self.rank = rank
+        self.dyn_rank = int(dyn_rank) if dyn_rank is not None else rank
         self.scaling = alpha / rank
         self.dyn_scaling = math.sqrt(self.out_features / 896.0) * 1.2
         self.router_temp = router_temp
@@ -75,8 +77,8 @@ class MetaMoLELinear(nn.Module):
         self.router_bias = nn.Parameter(torch.zeros(num_experts, device=device, dtype=dtype))
 
         # Stage 2 Dynamic Scratchpad & Meta-SGD Learning Rates (activated during surgery)
-        self.A_dyn = nn.Parameter(torch.empty(rank, self.in_features, device=device, dtype=dtype), requires_grad=False)
-        self.B_dyn = nn.Parameter(torch.zeros(self.out_features, rank, device=device, dtype=dtype), requires_grad=False)
+        self.A_dyn = nn.Parameter(torch.empty(self.dyn_rank, self.in_features, device=device, dtype=dtype), requires_grad=False)
+        self.B_dyn = nn.Parameter(torch.zeros(self.out_features, self.dyn_rank, device=device, dtype=dtype), requires_grad=False)
 
         # Meta-SGD inverse-softplus parameters (softplus(-4.6) ~= 0.01)
         self.raw_eta_gate = nn.Parameter(torch.tensor(-4.6, device=device, dtype=dtype), requires_grad=False)
@@ -107,7 +109,7 @@ class MetaMoLELinear(nn.Module):
             self.router_bias.zero_()
 
             # Initialize A_dyn orthogonally as well
-            flat_A_dyn = torch.empty(self.rank, self.in_features, dtype=torch.float32)
+            flat_A_dyn = torch.empty(self.dyn_rank, self.in_features, dtype=torch.float32)
             nn.init.orthogonal_(flat_A_dyn)
             self.A_dyn.copy_(flat_A_dyn.to(device=device, dtype=dtype))
 
@@ -143,7 +145,7 @@ class MetaMoLELinear(nn.Module):
 
         # Activate Scratchpad & Meta-SGD step sizes if this layer participates in TTT
         if self.is_ttt_layer:
-            flat_A_dyn = torch.empty(self.rank, self.in_features, dtype=torch.float32)
+            flat_A_dyn = torch.empty(self.dyn_rank, self.in_features, dtype=torch.float32)
             nn.init.orthogonal_(flat_A_dyn)
             self.A_dyn.copy_(flat_A_dyn.to(device=device, dtype=dtype))
             self.B_dyn.zero_()

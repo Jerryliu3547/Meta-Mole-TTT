@@ -315,6 +315,23 @@ def load_benchmark_suite(
     return items[:num_samples]
 
 
+def format_concise_query(question: str) -> str:
+    """
+    Preserves step-by-step CoT (`####`) or explicit output-format instructions untouched,
+    and appends a concise-answer instruction to factual lookup / reading-comprehension questions.
+    """
+    q = question.strip()
+    q_low = q.lower()
+    if (
+        "####" in q
+        or "output only" in q_low
+        or "answer concisely" in q_low
+        or "answer with the correct option" in q_low
+    ):
+        return q
+    return f"{q} Answer concisely with only the exact answer."
+
+
 def _normalize_qa_text(text: str) -> str:
     """Standard SQuAD/HotpotQA answer normalization (lowercase, strip articles & punctuation)."""
     text = text.lower()
@@ -326,15 +343,23 @@ def _normalize_qa_text(text: str) -> str:
 def compute_qa_metrics(prediction: str, ground_truth: str) -> Dict[str, Any]:
     """
     Computes standard reading-comprehension QA metrics:
-      - em: Exact Match after SQuAD normalization
+      - em: Exact Match after SQuAD normalization (extracts `#### <ans>` first when present)
       - f1: Token-level F1 overlap
       - substring: Normalized ground_truth contained in normalized prediction
     """
-    pred_norm = _normalize_qa_text(prediction)
+    raw_pred = prediction.strip()
+    # If model produced step-by-step CoT ending in `#### <answer>`, score the extracted final answer
+    if "####" in raw_pred:
+        m_hash = re.search(r"####\s*([^\n]+)", raw_pred)
+        if m_hash:
+            raw_pred = m_hash.group(1).strip()
+
+    pred_norm = _normalize_qa_text(raw_pred)
+    full_pred_norm = _normalize_qa_text(prediction)
     gt_norm = _normalize_qa_text(ground_truth)
 
     em = 1.0 if (gt_norm and pred_norm == gt_norm) else 0.0
-    substring = 1.0 if (gt_norm and gt_norm in pred_norm) else 0.0
+    substring = 1.0 if (gt_norm and (gt_norm in pred_norm or gt_norm in full_pred_norm)) else 0.0
 
     pred_tokens = pred_norm.split()
     gt_tokens = gt_norm.split()
@@ -370,24 +395,27 @@ _NIAH_HAYSTACK_PARAGRAPHS = [
 
 
 def _build_niah_benchmark(
-    num_samples: int = 12,
+    num_samples: int = 18,
     haystack_tokens: int = 1024,
     seed: int = 42,
 ) -> List[BenchmarkItem]:
     """
-    Constructs a controlled Needle-in-a-Haystack (NIAH) benchmark at configurable context
-    lengths (~haystack_tokens words/tokens) with needles placed at start, middle, and end
-    to test lost-in-the-middle resistance and length extrapolation completely offline.
+    Constructs a de-confounded Needle-in-a-Haystack (NIAH) benchmark using a balanced
+    Latin-square `(task x depth)` schedule. At `num_samples=18`, every one of the 6 tasks
+    is evaluated at `start`, `middle`, and `end` (`6 x 3 = 18` full factorial grid).
     """
     rng = random.Random(seed)
     depths = ["start", "middle", "end"]
+    num_tasks = len(PARADIGM_A_SAMPLE_ITEMS)
     # Approx ~35 words per distractor paragraph; estimate ~1.3 tokens/word
     target_words = max(120, int(haystack_tokens / 1.3))
     items: List[BenchmarkItem] = []
 
     for i in range(num_samples):
-        base_item = PARADIGM_A_SAMPLE_ITEMS[i % len(PARADIGM_A_SAMPLE_ITEMS)]
-        depth = depths[i % len(depths)]
+        task_idx = i % num_tasks
+        round_idx = i // num_tasks
+        base_item = PARADIGM_A_SAMPLE_ITEMS[task_idx]
+        depth = depths[(task_idx + round_idx) % len(depths)]
 
         # Assemble distractor paragraphs until reaching target_words
         paras: List[str] = []
@@ -411,7 +439,7 @@ def _build_niah_benchmark(
             BenchmarkItem(
                 task_name=f"niah_{depth}_{haystack_tokens}t_{i+1}_{base_item.task_name}",
                 context_premise=long_context,
-                query_input=base_item.query_input,
+                query_input=format_concise_query(base_item.query_input),
                 ground_truth=base_item.ground_truth,
             )
         )
@@ -420,14 +448,14 @@ def _build_niah_benchmark(
 
 def load_paradigm_a_benchmark(
     suite: str = "hotpotqa",
-    num_samples: int = 20,
+    num_samples: int = 18,
     haystack_tokens: int = 1024,
     seed: int = 42,
 ) -> List[BenchmarkItem]:
     """
     Loads Paradigm A (Document/Book -> Scratchpad -> Isolated Question) evaluation suites:
       - 'sample': 6 built-in short sanity items
-      - 'niah': Offline Needle-in-a-Haystack at `haystack_tokens` length (start/middle/end)
+      - 'niah': Offline Needle-in-a-Haystack at `haystack_tokens` length (balanced 6x3 grid)
       - 'squad': Real Wikipedia reading comprehension (`rajpurkar/squad`, validation)
       - 'hotpotqa': Real multi-hop distractor QA (`hotpotqa/hotpot_qa`, validation)
       - 'quality': Real long-document / book-chapter QA (`emozilla/quality`, validation)
@@ -435,7 +463,16 @@ def load_paradigm_a_benchmark(
     """
     suite_key = suite.strip().lower()
     if suite_key == "sample":
-        return PARADIGM_A_SAMPLE_ITEMS[:num_samples]
+        return [
+            BenchmarkItem(
+                task_name=it.task_name,
+                few_shot_demos=it.few_shot_demos,
+                query_input=format_concise_query(it.query_input),
+                ground_truth=it.ground_truth,
+                context_premise=it.context_premise,
+            )
+            for it in PARADIGM_A_SAMPLE_ITEMS[:num_samples]
+        ]
     if suite_key == "niah":
         return _build_niah_benchmark(num_samples=num_samples, haystack_tokens=haystack_tokens, seed=seed)
 
@@ -460,7 +497,7 @@ def load_paradigm_a_benchmark(
                         BenchmarkItem(
                             task_name=f"hotpotqa_val_{idx+1}",
                             context_premise=premise,
-                            query_input=q,
+                            query_input=format_concise_query(q),
                             ground_truth=a,
                         )
                     )
@@ -479,7 +516,7 @@ def load_paradigm_a_benchmark(
                         BenchmarkItem(
                             task_name=f"squad_val_{idx+1}",
                             context_premise=premise,
-                            query_input=q,
+                            query_input=format_concise_query(q),
                             ground_truth=a,
                         )
                     )

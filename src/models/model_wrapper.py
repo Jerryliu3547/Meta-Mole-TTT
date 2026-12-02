@@ -46,11 +46,13 @@ class MetaMoLEModel(nn.Module):
         alpha: float = 16.0,
         router_temp: float = 1.0,
         ttt_layer_indices: Union[str, List[int]] = "all",
+        dyn_rank: Optional[int] = None,
     ):
         super().__init__()
         self.base_model = base_model
         self.num_experts = num_experts
         self.rank = rank
+        self.dyn_rank = int(dyn_rank) if dyn_rank is not None else rank
         self.alpha = alpha
         self.router_temp = router_temp
         self.ttt_layer_indices_spec = ttt_layer_indices
@@ -125,6 +127,7 @@ class MetaMoLEModel(nn.Module):
                     alpha=self.alpha,
                     router_temp=self.router_temp,
                     is_ttt_layer=is_ttt,
+                    dyn_rank=self.dyn_rank,
                 )
                 setattr(module, child_name, mole_linear)
                 self.mole_layers.append(mole_linear)
@@ -301,6 +304,7 @@ class MetaMoLEModel(nn.Module):
         config_data = {
             "num_experts": self.num_experts,
             "rank": self.rank,
+            "dyn_rank": self.dyn_rank,
             "alpha": self.alpha,
             "router_temp": self.router_temp,
             "ttt_layer_indices_spec": self.ttt_layer_indices_spec,
@@ -309,10 +313,18 @@ class MetaMoLEModel(nn.Module):
         torch.save(config_data, os.path.join(output_dir, "meta_mole_config.pt"))
 
     def load_mole_weights(self, checkpoint_dir: str, strict: bool = False):
-        """Loads lightweight Meta-MoLE weights from checkpoint."""
+        """Loads lightweight Meta-MoLE weights, safely skipping mismatched scratchpad shapes."""
         weight_path = os.path.join(checkpoint_dir, "meta_mole_weights.pt")
         if not os.path.exists(weight_path):
             raise FileNotFoundError(f"Checkpoint not found at {weight_path}")
 
         mole_state = torch.load(weight_path, map_location=self.base_model.device)
+        if not strict:
+            own_state = self.state_dict()
+            filtered_state = {}
+            for k, v in mole_state.items():
+                if k in own_state and own_state[k].shape != v.shape:
+                    continue
+                filtered_state[k] = v
+            mole_state = filtered_state
         self.load_state_dict(mole_state, strict=strict)
