@@ -390,3 +390,116 @@ def test_decoupled_dyn_rank_and_accum_adam_chunk0_grads():
         ga = _run_fomaml_accum(" ".join(f"alpha_tok_{i}" for i in range(12)))
         gb = _run_fomaml_accum(" ".join(f"beta_tok_{i}" for i in range(12)))
         assert (ga - gb).norm().item() > 0, "FOMAML + accum_chunks must receive Chunk 0 gradients!"
+
+
+def test_v3_meta_reader_lossless_surgery_frozen_anchors_and_baseline_isolation():
+    """
+    Verifies all v3 invariants:
+      1. Non-TTT lower layers set b_{N+1} = -20.0 (0% dead gate leak) and achieve lossless t=0 surgery.
+      2. Outer Meta-Reader (`A_reader, B_reader`) stays bitwise fixed during test-time adaptation (`TTTInferenceEngine`).
+      3. After a Stage 2 outer optimizer step, Stage 1 anchors (`A_static, B_static`) remain bitwise
+         unchanged (zero weight-decay drift), non-TTT `b_{N+1}` stays `-20.0`, while `B_reader` grows
+         non-zero in BOTH lower-half and upper-half layers.
+      4. `set_reader_enabled(False)` cleanly isolates baseline outputs, and Unicode en-dash `24–10` matches `24-10`.
+    """
+    # Unicode en-dash normalization check
+    m_dash = compute_qa_metrics("24-10", "24–10")
+    assert m_dash["em"] == 1.0 and m_dash["f1"] == 1.0 and m_dash["substring"] == 1.0
+
+    # Verify NIAH de-biased Charlie city is Lisbon (not New York)
+    sample_items = load_paradigm_a_benchmark(suite="sample", num_samples=6)
+    assert sample_items[1].ground_truth == "Lisbon"
+
+    torch.manual_seed(21)
+    tok = _DummyTokenizer()
+    base = _TinyCausalLM(vocab_size=256, d_model=32, num_layers=2)
+    mole = MetaMoLEModel(
+        base_model=base,
+        target_modules=["q_proj", "v_proj", "o_proj"],
+        num_experts=3,
+        rank=4,
+        dyn_rank=16,
+        reader_rank=8,
+        reader_scaling=2.0,
+        alpha=0.4,
+        ttt_layer_indices="upper_half",
+    )
+
+    # Check lossless t=0 surgery on lower-half non-TTT layer
+    lower_layer = [l for l in mole.mole_layers if not l.is_ttt_layer][0]
+    upper_layer = [l for l in mole.mole_layers if l.is_ttt_layer][0]
+    x_probe = torch.randn(2, 5, 32)
+    with torch.no_grad():
+        out_lower_s1, _, _ = lower_layer(x_probe)
+
+    mole.expand_for_stage2_surgery(
+        freeze_static_experts=True,
+        scratchpad_bias_init=0.8,
+        enable_meta_reader=True,
+    )
+    assert abs(lower_layer.router_bias[-1].item() - (-20.0)) < 1e-5
+    assert abs(upper_layer.router_bias[-1].item() - 0.8) < 1e-5
+    with torch.no_grad():
+        out_lower_s2, _, gates_lower_s2 = lower_layer(x_probe)
+    assert (out_lower_s2 - out_lower_s1).abs().max().item() < 1e-6, "Lower non-TTT layer must be lossless at t=0"
+    assert gates_lower_s2[..., -1].max().item() < 1e-6, "Lower non-TTT layer must waste 0% gate mass on dead B_dyn"
+
+    # Snapshot frozen Stage 1 anchors before outer step
+    anchor_snaps = [(l.A_static.detach().clone(), l.B_static.detach().clone()) for l in mole.mole_layers]
+
+    ds = ParadigmADataset(
+        samples=[{
+            "premise": " ".join(f"doc_word_{i}" for i in range(30)),
+            "question": "What is doc_word_5?",
+            "answer": "doc_word_5",
+            "task_name": "v3_ep",
+        }],
+        tokenizer=tok,
+        max_length=64,
+        support_mode="chunked_clm",
+        chunk_size=12,
+        chunk_stride=10,
+        max_chunks=4,
+    )
+    with tempfile.TemporaryDirectory() as tmp_s2:
+        trainer = Stage2FOMAMLTrainer(
+            model=mole,
+            episodes=[ds[0]],
+            inner_steps=2,
+            meta_lr_gate=1e-3,
+            meta_lr_scratchpad=1e-3,
+            meta_lr_eta=1e-3,
+            meta_lr_reader=5e-3,
+            meta_batch_size=1,
+            total_episodes=1,
+            inner_chunk_batch_size=2,
+            output_dir=tmp_s2,
+        )
+        trainer.train()
+
+    # 1. Frozen anchors must be BITWISE unchanged (zero AdamW weight decay!)
+    for (a_snap, b_snap), l in zip(anchor_snaps, mole.mole_layers):
+        assert torch.equal(a_snap, l.A_static), "A_static must remain bitwise frozen!"
+        assert torch.equal(b_snap, l.B_static), "B_static must remain bitwise frozen!"
+
+    # 2. Non-TTT dead gate row must stay shut at -20.0, and B_reader must grow in BOTH lower & upper layers!
+    assert lower_layer.router_bias[-1].item() == -20.0, "Non-TTT dead gate bias must remain -20.0!"
+    assert lower_layer.B_reader.norm().item() > 0.0, "Lower-layer Meta-Reader must receive outer updates!"
+    assert upper_layer.B_reader.norm().item() > 0.0, "Upper-layer Meta-Reader must receive outer updates!"
+
+    # 3. Verify `set_reader_enabled(False)` isolates baselines cleanly
+    with torch.no_grad():
+        mole.set_reader_enabled(True)
+        out_with_reader, _, _ = lower_layer(x_probe)
+        mole.set_reader_enabled(False)
+        out_without_reader, _, _ = lower_layer(x_probe)
+        mole.set_reader_enabled(True)
+    assert (out_with_reader - out_without_reader).abs().max().item() > 0.0
+
+    # 4. Verify Meta-Reader stays bitwise fixed during TTT inference
+    reader_snaps = [(l.A_reader.detach().clone(), l.B_reader.detach().clone()) for l in mole.mole_layers]
+    engine = TTTInferenceEngine(model=mole, tokenizer=tok, inner_steps=2, chunk_size=12, chunk_stride=10)
+    _ = engine.adapt_and_generate(query_prompt="What is doc_word_5?", context_premise=" ".join(f"w_{i}" for i in range(25)), max_new_tokens=3)
+    for (ar_snap, br_snap), l in zip(reader_snaps, mole.mole_layers):
+        assert torch.equal(ar_snap, l.A_reader), "A_reader must stay fixed at test time!"
+        assert torch.equal(br_snap, l.B_reader), "B_reader must stay fixed at test time!"

@@ -373,7 +373,11 @@ class TTTInferenceEngine:
                     query_prompt=query_prompt,
                     context_premise=context_premise,
                 )
-                adapted_phi = self._adapt_parameters(support_tensors)
+                self.model.set_detach_reader(True)
+                try:
+                    adapted_phi = self._adapt_parameters(support_tensors)
+                finally:
+                    self.model.set_detach_reader(False)
 
                 # 2. Apply adapted parameters
                 if adapted_phi:

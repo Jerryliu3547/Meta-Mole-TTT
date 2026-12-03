@@ -129,9 +129,9 @@ PARADIGM_A_SAMPLE_ITEMS: List[BenchmarkItem] = [
     ),
     BenchmarkItem(
         task_name="paradigm_a_entity_location",
-        context_premise="Employee directory: Alice is stationed in Berlin. Bob is stationed in Tokyo. Charlie is stationed in New York. David is stationed in Sydney.",
+        context_premise="Employee directory: Alice is stationed in Berlin. Bob is stationed in Tokyo. Charlie is stationed in Lisbon. David is stationed in Sydney.",
         query_input="Which city is Charlie stationed in?",
-        ground_truth="New York",
+        ground_truth="Lisbon",
     ),
     BenchmarkItem(
         task_name="paradigm_a_secret_code",
@@ -333,8 +333,10 @@ def format_concise_query(question: str) -> str:
 
 
 def _normalize_qa_text(text: str) -> str:
-    """Standard SQuAD/HotpotQA answer normalization (lowercase, strip articles & punctuation)."""
+    """Standard SQuAD/HotpotQA answer normalization (lowercase, normalize Unicode dashes, strip articles & punctuation)."""
     text = text.lower()
+    for dash in ("\u2013", "\u2014", "\u2212", "\u2010", "\u2011"):
+        text = text.replace(dash, "-")
     text = "".join(ch for ch in text if ch not in string.punctuation)
     text = re.sub(r"\b(a|an|the)\b", " ", text)
     return " ".join(text.split())

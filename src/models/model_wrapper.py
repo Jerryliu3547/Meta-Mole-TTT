@@ -47,12 +47,16 @@ class MetaMoLEModel(nn.Module):
         router_temp: float = 1.0,
         ttt_layer_indices: Union[str, List[int]] = "all",
         dyn_rank: Optional[int] = None,
+        reader_rank: int = 16,
+        reader_scaling: float = 2.0,
     ):
         super().__init__()
         self.base_model = base_model
         self.num_experts = num_experts
         self.rank = rank
         self.dyn_rank = int(dyn_rank) if dyn_rank is not None else rank
+        self.reader_rank = int(reader_rank)
+        self.reader_scaling = float(reader_scaling)
         self.alpha = alpha
         self.router_temp = router_temp
         self.ttt_layer_indices_spec = ttt_layer_indices
@@ -128,6 +132,8 @@ class MetaMoLEModel(nn.Module):
                     router_temp=self.router_temp,
                     is_ttt_layer=is_ttt,
                     dyn_rank=self.dyn_rank,
+                    reader_rank=self.reader_rank,
+                    reader_scaling=self.reader_scaling,
                 )
                 setattr(module, child_name, mole_linear)
                 self.mole_layers.append(mole_linear)
@@ -138,13 +144,25 @@ class MetaMoLEModel(nn.Module):
         self,
         freeze_static_experts: bool = True,
         scratchpad_bias_init: float = -2.0,
+        enable_meta_reader: bool = False,
     ):
-        """Performs N -> N+1 gate expansion surgery on all injected layers."""
+        """Performs N -> N+1 gate expansion surgery (and optional Meta-Reader activation) on all injected layers."""
         for layer in self.mole_layers:
             layer.expand_for_stage2_surgery(
                 freeze_static_experts=freeze_static_experts,
                 scratchpad_bias_init=scratchpad_bias_init,
+                enable_meta_reader=enable_meta_reader,
             )
+
+    def set_reader_enabled(self, enabled: bool):
+        """Enables or disables the Stage 2 Meta-Reader delta (for clean baseline isolation)."""
+        for layer in self.mole_layers:
+            layer.reader_enabled = bool(enabled)
+
+    def set_detach_reader(self, detach: bool):
+        """Controls whether Meta-Reader weights are detached during inner-loop CLM epochs."""
+        for layer in self.mole_layers:
+            layer._detach_reader_in_inner = bool(detach)
 
     def set_router_temperature(self, temp: float):
         """Updates router temperature for all layers (for temperature annealing)."""
@@ -295,7 +313,10 @@ class MetaMoLEModel(nn.Module):
         os.makedirs(output_dir, exist_ok=True)
         mole_state = {}
         for name, param in self.named_parameters():
-            if any(k in name for k in ["A_static", "B_static", "router_weight", "router_bias", "A_dyn", "B_dyn", "raw_eta"]):
+            if any(
+                k in name
+                for k in ["A_static", "B_static", "router_weight", "router_bias", "A_dyn", "B_dyn", "A_reader", "B_reader", "raw_eta"]
+            ):
                 mole_state[name] = param.data.cpu()
 
         torch.save(mole_state, os.path.join(output_dir, "meta_mole_weights.pt"))
@@ -305,26 +326,32 @@ class MetaMoLEModel(nn.Module):
             "num_experts": self.num_experts,
             "rank": self.rank,
             "dyn_rank": self.dyn_rank,
+            "reader_rank": self.reader_rank,
+            "reader_scaling": self.reader_scaling,
             "alpha": self.alpha,
             "router_temp": self.router_temp,
             "ttt_layer_indices_spec": self.ttt_layer_indices_spec,
             "stage": self.mole_layers[0].stage if self.mole_layers else 1,
+            "use_meta_reader": self.mole_layers[0].use_meta_reader if self.mole_layers else False,
         }
         torch.save(config_data, os.path.join(output_dir, "meta_mole_config.pt"))
 
     def load_mole_weights(self, checkpoint_dir: str, strict: bool = False):
-        """Loads lightweight Meta-MoLE weights, safely skipping mismatched scratchpad shapes."""
+        """Loads lightweight Meta-MoLE weights, safely skipping mismatched scratchpad/reader shapes."""
         weight_path = os.path.join(checkpoint_dir, "meta_mole_weights.pt")
         if not os.path.exists(weight_path):
             raise FileNotFoundError(f"Checkpoint not found at {weight_path}")
 
         mole_state = torch.load(weight_path, map_location=self.base_model.device)
+        skipped = 0
         if not strict:
             own_state = self.state_dict()
             filtered_state = {}
             for k, v in mole_state.items():
                 if k in own_state and own_state[k].shape != v.shape:
+                    skipped += 1
                     continue
                 filtered_state[k] = v
             mole_state = filtered_state
         self.load_state_dict(mole_state, strict=strict)
+        print(f"[MetaMoLEModel] Loaded {len(mole_state)} tensors from {checkpoint_dir} (skipped {skipped} shape-mismatched).")

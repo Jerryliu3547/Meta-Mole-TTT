@@ -61,9 +61,11 @@ def build_model_and_tokenizer(cfg: Dict[str, Any], device: torch.device):
     mole_model = MetaMoLEModel(
         base_model=base_model,
         target_modules=model_cfg.get("target_modules"),
-        num_experts=model_cfg.get("num_experts", 6),
+        num_experts=model_cfg.get("num_experts", 3),
         rank=model_cfg.get("rank", 8),
         dyn_rank=model_cfg.get("dyn_rank"),
+        reader_rank=model_cfg.get("reader_rank", 16),
+        reader_scaling=float(model_cfg.get("reader_scaling", 2.0)),
         alpha=model_cfg.get("alpha", 0.4),
         router_temp=model_cfg.get("router_temp", 1.0),
         ttt_layer_indices=model_cfg.get("ttt_layer_indices", "upper_half"),
@@ -116,12 +118,13 @@ def run_surgery(cfg: Dict[str, Any], device: torch.device):
     mole_model, _ = build_model_and_tokenizer(cfg, device)
     surg_cfg = cfg["surgery"]
 
-    # Check if we can reuse existing Stage 1 anchors (e.g. from tier1/stage1)
-    s1_src = surg_cfg.get("stage1_source_dir", "checkpoints/tier1/stage1")
-    s1_fallback = cfg["stage1"].get("output_dir", "checkpoints/paradigm_a/stage1")
+    # Prioritize this config's Stage 1 directory first so matching num_experts is loaded cleanly
+    s1_primary = cfg["stage1"].get("output_dir", "checkpoints/paradigm_a/stage1")
+    s1_alt = surg_cfg.get("stage1_source_dir")
+    candidates = [c for c in [s1_primary, s1_alt] if c]
 
     chosen_s1 = None
-    for cand in [s1_src, s1_fallback]:
+    for cand in candidates:
         if os.path.exists(os.path.join(cand, "meta_mole_weights.pt")):
             chosen_s1 = cand
             break
@@ -132,10 +135,12 @@ def run_surgery(cfg: Dict[str, Any], device: torch.device):
     else:
         print("[Paradigm A] Warning: No Stage 1 checkpoint found. Using fresh random initialization for anchors.")
 
-    print("[Paradigm A] Performing expand_for_stage2_surgery()...")
+    enable_reader = bool(surg_cfg.get("enable_meta_reader", True))
+    print(f"[Paradigm A] Performing expand_for_stage2_surgery(enable_meta_reader={enable_reader})...")
     mole_model.expand_for_stage2_surgery(
         freeze_static_experts=surg_cfg.get("freeze_static_experts", True),
         scratchpad_bias_init=float(surg_cfg.get("scratchpad_bias_init", -2.0)),
+        enable_meta_reader=enable_reader,
     )
 
     save_dir = surg_cfg.get("output_dir", "checkpoints/paradigm_a/stage2_init")
@@ -156,6 +161,7 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
     mole_model.expand_for_stage2_surgery(
         freeze_static_experts=cfg["surgery"].get("freeze_static_experts", True),
         scratchpad_bias_init=float(cfg["surgery"].get("scratchpad_bias_init", 0.8)),
+        enable_meta_reader=bool(cfg["surgery"].get("enable_meta_reader", True)),
     )
 
     s2_out_dir = s2_cfg.get("output_dir", "checkpoints/paradigm_a/stage2")
@@ -192,10 +198,11 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
     trainer = Stage2FOMAMLTrainer(
         model=mole_model,
         episodes=episodes,
-        inner_steps=s2_cfg.get("inner_steps", 6),
+        inner_steps=s2_cfg.get("inner_steps", 5),
         meta_lr_gate=float(s2_cfg.get("meta_lr_gate", 2e-4)),
         meta_lr_scratchpad=float(s2_cfg.get("meta_lr_scratchpad", 2e-4)),
         meta_lr_eta=float(s2_cfg.get("meta_lr_eta", 1e-3)),
+        meta_lr_reader=float(s2_cfg.get("meta_lr_reader", 5e-4)),
         gamma_kl=float(s2_cfg.get("gamma_kl", 0.1)),
         gamma_ortho=float(s2_cfg.get("gamma_ortho", 0.05)),
         lambda_kl=float(s2_cfg.get("lambda_kl", 0.1)),
@@ -244,6 +251,7 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
     mole_model.expand_for_stage2_surgery(
         freeze_static_experts=cfg["surgery"].get("freeze_static_experts", True),
         scratchpad_bias_init=float(cfg["surgery"].get("scratchpad_bias_init", 0.8)),
+        enable_meta_reader=bool(cfg["surgery"].get("enable_meta_reader", True)),
     )
     if os.path.exists(os.path.join(s2_ckpt, "meta_mole_weights.pt")):
         print(f"[Paradigm A] Loading trained checkpoint from {s2_ckpt}...")
@@ -294,7 +302,8 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
         orig_scalings = [(l.scaling, l.dyn_scaling) for l in mole_model.mole_layers]
         orig_steps = engine.inner_steps
 
-        # 1. Base Model (Zero Context in Prompt — sanity check)
+        # 1. Base Model (Zero Context in Prompt — sanity check, all MoLE/Reader/Scratchpad off)
+        mole_model.set_reader_enabled(False)
         for l in mole_model.mole_layers:
             l.scaling = 0.0
             l.dyn_scaling = 0.0
@@ -307,7 +316,7 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
             use_memory_system_prompt=True,
         ).strip().replace("\n", " ")
 
-        # 2. Base Model (Full Context in Prompt — prompt-stuffing reference)
+        # 2. Base Model (Full Context in Prompt — prompt-stuffing reference, all MoLE/Reader/Scratchpad off)
         base_full_out = engine.adapt_and_generate(
             query_prompt=full_context_query,
             few_shot_demos=None,
@@ -315,9 +324,10 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
             max_new_tokens=max_new_tokens,
         ).strip().replace("\n", " ")
 
-        # Restore scaling & inner steps
+        # Restore scaling, Meta-Reader & inner steps exclusively for Row 3 (Meta-MoLE-TTT)
         for l_i, l in enumerate(mole_model.mole_layers):
             l.scaling, l.dyn_scaling = orig_scalings[l_i]
+        mole_model.set_reader_enabled(True)
         engine.inner_steps = orig_steps
 
         # 3. Meta-MoLE-TTT (Chunked CLM Scratchpad — Zero Context in Prompt)
@@ -353,8 +363,9 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
         print(f"  [2. Base (Full Context Prompt)]  F1={m_bf['f1']:.2f} Sub={int(m_bf['substring'])} | {base_full_out[:65]}")
         print(f"  [3. Meta-MoLE-TTT (Scratchpad)]  F1={m_mm['f1']:.2f} Sub={int(m_mm['substring'])} ({clm_str}) | {mole_mem_out[:55]}")
 
-        # 4. Optional Single-LoRA CLM TTT (PERK-style ablation: disable static experts, fixed eta)
+        # 4. Optional Single-LoRA CLM TTT (PERK-style ablation: disable static experts & Meta-Reader, fixed eta)
         if compare_perk:
+            mole_model.set_reader_enabled(False)
             for l in mole_model.mole_layers:
                 l.scaling = 0.0
             engine.ad_hoc_eta = 0.1
@@ -367,6 +378,7 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
             engine.ad_hoc_eta = None
             for l_i, l in enumerate(mole_model.mole_layers):
                 l.scaling, l.dyn_scaling = orig_scalings[l_i]
+            mole_model.set_reader_enabled(True)
             m_pk = compute_qa_metrics(perk_out, item.ground_truth)
             stats["perk_ablation"]["em"] += m_pk["em"]
             stats["perk_ablation"]["f1"] += m_pk["f1"]

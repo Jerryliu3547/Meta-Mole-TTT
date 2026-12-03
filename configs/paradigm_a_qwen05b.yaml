@@ -3,9 +3,11 @@
 
 model:
   name_or_path: "Qwen/Qwen2.5-0.5B-Instruct"
-  num_experts: 6
+  num_experts: 3
   rank: 8
   dyn_rank: 32
+  reader_rank: 16
+  reader_scaling: 2.0
   alpha: 0.4
   router_temp: 1.0
   target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj"]
@@ -31,8 +33,8 @@ stage1:
 
 surgery:
   freeze_static_experts: true
+  enable_meta_reader: true
   scratchpad_bias_init: 0.8
-  stage1_source_dir: "checkpoints/tier1/stage1"
   output_dir: "checkpoints/paradigm_a/stage2_init"
 
 stage2:
@@ -45,12 +47,13 @@ stage2:
   haystack_tokens: 512
   chunk_size: 256
   chunk_stride: 192
-  max_chunks: 16
+  max_chunks: 6
   inner_chunk_batch_size: 2
-  inner_steps: 6
+  inner_steps: 5
   meta_lr_gate: 5.0e-4
   meta_lr_scratchpad: 5.0e-4
   meta_lr_eta: 2.0e-3
+  meta_lr_reader: 5.0e-4
   gamma_kl: 0.05
   gamma_ortho: 0.05
   lambda_kl: 0.05

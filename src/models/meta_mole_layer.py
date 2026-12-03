@@ -46,6 +46,8 @@ class MetaMoLELinear(nn.Module):
         router_temp: float = 1.0,
         is_ttt_layer: bool = True,
         dyn_rank: Optional[int] = None,
+        reader_rank: int = 16,
+        reader_scaling: float = 2.0,
     ):
         super().__init__()
         self.in_features = base_layer.in_features
@@ -53,11 +55,16 @@ class MetaMoLELinear(nn.Module):
         self.num_experts = num_experts
         self.rank = rank
         self.dyn_rank = int(dyn_rank) if dyn_rank is not None else rank
+        self.reader_rank = int(reader_rank)
         self.scaling = alpha / rank
         self.dyn_scaling = math.sqrt(self.out_features / 896.0) * 1.2
+        self.reader_scaling = float(reader_scaling)
         self.router_temp = router_temp
         self.is_ttt_layer = is_ttt_layer
         self.stage = 1  # 1 = Pure Collaborative MoLE, 2 = Frozen Anchors + Meta-TTT Scratchpad
+        self.use_meta_reader: bool = False
+        self.reader_enabled: bool = True
+        self._detach_reader_in_inner: bool = False
 
         # Freeze base projection layer
         self.base_layer = base_layer
@@ -79,6 +86,10 @@ class MetaMoLELinear(nn.Module):
         # Stage 2 Dynamic Scratchpad & Meta-SGD Learning Rates (activated during surgery)
         self.A_dyn = nn.Parameter(torch.empty(self.dyn_rank, self.in_features, device=device, dtype=dtype), requires_grad=False)
         self.B_dyn = nn.Parameter(torch.zeros(self.out_features, self.dyn_rank, device=device, dtype=dtype), requires_grad=False)
+
+        # Stage 2 Outer "Meta-Reader" LoRA Residual on Expert #N (fixed at test time, outer-trained across all layers)
+        self.A_reader = nn.Parameter(torch.empty(self.reader_rank, self.in_features, device=device, dtype=dtype), requires_grad=False)
+        self.B_reader = nn.Parameter(torch.zeros(self.out_features, self.reader_rank, device=device, dtype=dtype), requires_grad=False)
 
         # Meta-SGD inverse-softplus parameters (softplus(-4.6) ~= 0.01)
         self.raw_eta_gate = nn.Parameter(torch.tensor(-4.6, device=device, dtype=dtype), requires_grad=False)
@@ -108,20 +119,27 @@ class MetaMoLELinear(nn.Module):
             self.router_weight.copy_(rw_init.to(device=device, dtype=dtype))
             self.router_bias.zero_()
 
-            # Initialize A_dyn orthogonally as well
+            # Initialize A_dyn and A_reader orthogonally
             flat_A_dyn = torch.empty(self.dyn_rank, self.in_features, dtype=torch.float32)
             nn.init.orthogonal_(flat_A_dyn)
             self.A_dyn.copy_(flat_A_dyn.to(device=device, dtype=dtype))
+
+            flat_A_reader = torch.empty(self.reader_rank, self.in_features, dtype=torch.float32)
+            nn.init.orthogonal_(flat_A_reader)
+            self.A_reader.copy_(flat_A_reader.to(device=device, dtype=dtype))
+            self.B_reader.zero_()
 
     @torch.no_grad()
     def expand_for_stage2_surgery(
         self,
         freeze_static_experts: bool = True,
         scratchpad_bias_init: float = -2.0,
+        enable_meta_reader: bool = False,
     ):
         """
-        Transitions layer from Stage 1 (N experts) to Stage 2 (N frozen anchors + 1 dynamic scratchpad).
-        Guarantees zero forward-pass discrepancy at inner step t=0 because B_dyn = 0.
+        Transitions layer from Stage 1 (N experts) to Stage 2 (N frozen anchors + optional Meta-Reader + 1 dynamic scratchpad).
+        Guarantees lossless forward-pass transition on non-TTT layers (b_{N+1} = -20) and zero scratchpad/reader
+        output at t=0 because B_dyn = 0 and B_reader = 0.
         """
         if self.stage == 2:
             return  # Already expanded
@@ -138,10 +156,25 @@ class MetaMoLELinear(nn.Module):
         new_b = torch.zeros(self.num_experts + 1, device=device, dtype=dtype)
         new_w[: self.num_experts].copy_(self.router_weight.data)
         new_b[: self.num_experts].copy_(self.router_bias.data)
-        new_b[self.num_experts] = scratchpad_bias_init  # Small initial softmax weight probe
+        # Silence dead N+1 scratchpad gate on non-TTT lower layers so 0% mass is wasted on B_dyn=0
+        new_b[self.num_experts] = scratchpad_bias_init if self.is_ttt_layer else -20.0
 
-        self.router_weight = nn.Parameter(new_w, requires_grad=True)
-        self.router_bias = nn.Parameter(new_b, requires_grad=True)
+        router_grad = bool(self.is_ttt_layer or enable_meta_reader)
+        self.router_weight = nn.Parameter(new_w, requires_grad=router_grad)
+        self.router_bias = nn.Parameter(new_b, requires_grad=router_grad)
+
+        # Activate Outer Meta-Reader LoRA across ALL layers when requested (fixed during inner-loop TTT)
+        self.use_meta_reader = bool(enable_meta_reader)
+        if self.use_meta_reader:
+            flat_A_reader = torch.empty(self.reader_rank, self.in_features, dtype=torch.float32)
+            nn.init.orthogonal_(flat_A_reader)
+            self.A_reader.copy_(flat_A_reader.to(device=device, dtype=dtype))
+            self.B_reader.zero_()
+            self.A_reader.requires_grad = True
+            self.B_reader.requires_grad = True
+        else:
+            self.A_reader.requires_grad = False
+            self.B_reader.requires_grad = False
 
         # Activate Scratchpad & Meta-SGD step sizes if this layer participates in TTT
         if self.is_ttt_layer:
@@ -244,8 +277,23 @@ class MetaMoLELinear(nn.Module):
         gate_dyn = gates[..., self.num_experts :]  # [..., 1]
 
         routed_static = torch.einsum("...nd,...n->...d", static_out, gates_static)
+        total_out = base_out + self.scaling * routed_static
 
-        # Dynamic Scratchpad
+        # Stage 2 Outer Meta-Reader (Expert #N unnormalized LoRA delta, fixed at test time)
+        if self.use_meta_reader and self.reader_enabled:
+            A_r = self.A_reader.detach() if self._detach_reader_in_inner else self.A_reader
+            B_r = self.B_reader.detach() if self._detach_reader_in_inner else self.B_reader
+            if A_r.dtype != x.dtype:
+                A_r = A_r.to(x.dtype)
+                B_r = B_r.to(x.dtype)
+            gate_reader = gates_static[..., -1:]  # Expert #N's gate probability [..., 1]
+            reader_out = F.linear(F.linear(x, A_r), B_r)
+            total_out = total_out + self.reader_scaling * (gate_reader * reader_out)
+
+        if not self.is_ttt_layer:
+            return total_out, logits, gates
+
+        # Dynamic Scratchpad (TTT layers only)
         if self._adapted_params is not None and "A_dyn" in self._adapted_params:
             curr_A_dyn = self._adapted_params["A_dyn"]
             curr_B_dyn = self._adapted_params["B_dyn"]
@@ -256,9 +304,9 @@ class MetaMoLELinear(nn.Module):
         curr_A_dyn = curr_A_dyn.to(x.dtype) if curr_A_dyn.dtype != x.dtype else curr_A_dyn
         curr_B_dyn = curr_B_dyn.to(x.dtype) if curr_B_dyn.dtype != x.dtype else curr_B_dyn
 
-        dyn_hidden = self.expert_norm(F.linear(x, curr_A_dyn))  # [..., r] unit-RMS key activation
+        dyn_hidden = self.expert_norm(F.linear(x, curr_A_dyn))  # [..., r_dyn] unit-RMS key activation
         dyn_out = F.linear(dyn_hidden, curr_B_dyn)  # [..., d_out]
         routed_dyn = gate_dyn * dyn_out
 
-        total_out = base_out + self.scaling * routed_static + self.dyn_scaling * routed_dyn
+        total_out = total_out + self.dyn_scaling * routed_dyn
         return total_out, logits, gates

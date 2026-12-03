@@ -56,6 +56,7 @@ class Stage2FOMAMLTrainer:
         meta_lr_gate: float = 2e-4,
         meta_lr_scratchpad: float = 2e-4,
         meta_lr_eta: float = 1e-3,
+        meta_lr_reader: float = 5e-4,
         gamma_kl: float = 0.1,
         gamma_ortho: float = 0.05,
         lambda_kl: float = 0.1,
@@ -104,25 +105,39 @@ class Stage2FOMAMLTrainer:
             self.model.to(self.device)
 
         # Build meta-optimizer for outer loop
-        # Parameters to meta-learn: router_weight, router_bias, A_dyn, raw_eta_*
+        # Parameters to meta-learn: router_weight, router_bias, A_dyn, raw_eta_*, and optional Meta-Reader (A_reader, B_reader)
         gate_meta_params = []
         scratchpad_meta_params = []
         eta_meta_params = []
+        reader_meta_params = []
+
+        def _zero_last_row_hook(grad: torch.Tensor) -> torch.Tensor:
+            g = grad.clone()
+            g[-1] = 0.0
+            return g
 
         for layer in self.model.mole_layers:
-            if not layer.is_ttt_layer:
-                continue
-            gate_meta_params.extend([layer.router_weight, layer.router_bias])
-            scratchpad_meta_params.append(layer.A_dyn)
-            eta_meta_params.extend([layer.raw_eta_gate, layer.raw_eta_A_dyn, layer.raw_eta_B_dyn])
+            if layer.router_weight.requires_grad:
+                gate_meta_params.extend([layer.router_weight, layer.router_bias])
+                if not layer.is_ttt_layer:
+                    # Keep dead N+1 scratchpad gate shut (-20.0) on non-TTT lower layers
+                    layer.router_weight.register_hook(_zero_last_row_hook)
+                    layer.router_bias.register_hook(_zero_last_row_hook)
+            if layer.use_meta_reader and layer.A_reader.requires_grad:
+                reader_meta_params.extend([layer.A_reader, layer.B_reader])
+            if layer.is_ttt_layer:
+                scratchpad_meta_params.append(layer.A_dyn)
+                eta_meta_params.extend([layer.raw_eta_gate, layer.raw_eta_A_dyn, layer.raw_eta_B_dyn])
 
-        self.outer_optimizer = AdamW(
-            [
-                {"params": gate_meta_params, "lr": meta_lr_gate},
-                {"params": scratchpad_meta_params, "lr": meta_lr_scratchpad},
-                {"params": eta_meta_params, "lr": meta_lr_eta},
-            ]
-        )
+        param_groups = [
+            {"params": gate_meta_params, "lr": meta_lr_gate, "weight_decay": 0.0},
+            {"params": scratchpad_meta_params, "lr": meta_lr_scratchpad, "weight_decay": 0.01},
+            {"params": eta_meta_params, "lr": meta_lr_eta, "weight_decay": 0.0},
+        ]
+        if reader_meta_params:
+            param_groups.append({"params": reader_meta_params, "lr": meta_lr_reader, "weight_decay": 0.01})
+
+        self.outer_optimizer = AdamW(param_groups)
         total_opt_steps = max(1, self.total_episodes // max(1, self.meta_batch_size))
         self.outer_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             self.outer_optimizer,
@@ -251,60 +266,64 @@ class Stage2FOMAMLTrainer:
             step_ce_sum = 0.0
 
             sdpa_ctx = _math_sdpa_context() if retain_step_graph else nullcontext()
-            with sdpa_ctx:
-                for mb_idx in mb_indices:
-                    c_start, c_end = chunk_slices[mb_idx]
-                    mb_input_ids = s_input_ids[c_start:c_end]
-                    mb_mask = s_mask[c_start:c_end]
-                    mb_labels = s_labels[c_start:c_end]
-                    ref_gates_list = ref_gates_cache[mb_idx]
+            self.model.set_detach_reader(not retain_step_graph)
+            try:
+                with sdpa_ctx:
+                    for mb_idx in mb_indices:
+                        c_start, c_end = chunk_slices[mb_idx]
+                        mb_input_ids = s_input_ids[c_start:c_end]
+                        mb_mask = s_mask[c_start:c_end]
+                        mb_labels = s_labels[c_start:c_end]
+                        ref_gates_list = ref_gates_cache[mb_idx]
 
-                    if self.surprise_weighting:
-                        s_out = self.model(input_ids=mb_input_ids, attention_mask=mb_mask)
-                        s_ce_loss = compute_surprise_weighted_clm_loss(s_out.logits, mb_labels)
-                    else:
-                        s_out = self.model(input_ids=mb_input_ids, attention_mask=mb_mask, labels=mb_labels)
-                        s_ce_loss = s_out.loss
+                        if self.surprise_weighting:
+                            s_out = self.model(input_ids=mb_input_ids, attention_mask=mb_mask)
+                            s_ce_loss = compute_surprise_weighted_clm_loss(s_out.logits, mb_labels)
+                        else:
+                            s_out = self.model(input_ids=mb_input_ids, attention_mask=mb_mask, labels=mb_labels)
+                            s_ce_loss = s_out.loss
 
-                    step_ce_sum += float(s_ce_loss.detach().item())
+                        step_ce_sum += float(s_ce_loss.detach().item())
 
-                    total_inner_kl = torch.tensor(0.0, device=self.device)
-                    total_inner_ortho = torch.tensor(0.0, device=self.device)
-                    t_i = 0
-                    for l_idx, layer in enumerate(self.model.mole_layers):
-                        if not layer.is_ttt_layer:
-                            continue
-                        a_d = current_phi[t_i]["A_dyn"]
-                        if l_idx < len(s_out.router_gates_list) and l_idx < len(ref_gates_list):
-                            g_layer = s_out.router_gates_list[l_idx]
-                            if g_layer.shape[-1] > layer.num_experts:
-                                gate_dyn_vals.append(float(g_layer[..., layer.num_experts].detach().mean().item()))
-                            total_inner_kl = total_inner_kl + compute_kl_trust_region_loss(
-                                g_layer,
-                                ref_gates_list[l_idx],
-                                num_static_experts=layer.num_experts,
+                        total_inner_kl = torch.tensor(0.0, device=self.device)
+                        total_inner_ortho = torch.tensor(0.0, device=self.device)
+                        t_i = 0
+                        for l_idx, layer in enumerate(self.model.mole_layers):
+                            if not layer.is_ttt_layer:
+                                continue
+                            a_d = current_phi[t_i]["A_dyn"]
+                            if l_idx < len(s_out.router_gates_list) and l_idx < len(ref_gates_list):
+                                g_layer = s_out.router_gates_list[l_idx]
+                                if g_layer.shape[-1] > layer.num_experts:
+                                    gate_dyn_vals.append(float(g_layer[..., layer.num_experts].detach().mean().item()))
+                                total_inner_kl = total_inner_kl + compute_kl_trust_region_loss(
+                                    g_layer,
+                                    ref_gates_list[l_idx],
+                                    num_static_experts=layer.num_experts,
+                                )
+                            total_inner_ortho = total_inner_ortho + compute_dynamic_orthogonality_loss(
+                                a_d, layer.A_static
                             )
-                        total_inner_ortho = total_inner_ortho + compute_dynamic_orthogonality_loss(
-                            a_d, layer.A_static
+                            t_i += 1
+
+                        mb_loss = (
+                            s_ce_loss
+                            + (self.gamma_kl * total_inner_kl / num_ttt)
+                            + (self.gamma_ortho * total_inner_ortho / num_ttt)
+                        ) / denom_mb
+
+                        mb_grads = torch.autograd.grad(
+                            mb_loss,
+                            active_tensors,
+                            create_graph=retain_step_graph,
+                            allow_unused=True,
                         )
-                        t_i += 1
-
-                    mb_loss = (
-                        s_ce_loss
-                        + (self.gamma_kl * total_inner_kl / num_ttt)
-                        + (self.gamma_ortho * total_inner_ortho / num_ttt)
-                    ) / denom_mb
-
-                    mb_grads = torch.autograd.grad(
-                        mb_loss,
-                        active_tensors,
-                        create_graph=retain_step_graph,
-                        allow_unused=True,
-                    )
-                    for g_i, g_val in enumerate(mb_grads):
-                        if g_val is not None:
-                            g_to_add = g_val if retain_step_graph else g_val.detach()
-                            accum_grads[g_i] = g_to_add if accum_grads[g_i] is None else (accum_grads[g_i] + g_to_add)
+                        for g_i, g_val in enumerate(mb_grads):
+                            if g_val is not None:
+                                g_to_add = g_val if retain_step_graph else g_val.detach()
+                                accum_grads[g_i] = g_to_add if accum_grads[g_i] is None else (accum_grads[g_i] + g_to_add)
+            finally:
+                self.model.set_detach_reader(False)
 
             mean_step_ce = step_ce_sum / denom_mb
             if inner_ce_start is None:
@@ -500,11 +519,18 @@ class Stage2FOMAMLTrainer:
                     vram_gb = torch.cuda.max_memory_allocated(self.device) / (1024 ** 3)
                     vram_str = f" | PeakVRAM: {vram_gb:.2f}GB"
 
+                rdr_norms = [
+                    float(torch.norm(l.B_reader.detach(), p="fro").item())
+                    for l in self.model.mole_layers
+                    if l.use_meta_reader
+                ]
+                rdr_str = f" | RdrNorm: {sum(rdr_norms)/len(rdr_norms):.3f}" if rdr_norms else ""
+
                 print(
                     f"Episode [{ep_idx:4d}/{num_episodes:4d}] ({self.maml_mode}) | "
                     f"Outer CE: {avg_ce:.4f} (Ref: {avg_ref_ce:.4f}, Gain: {mem_gain:+.4f}) | "
                     f"InCLM: {avg_in_start:.2f}->{avg_in_end:.2f} | "
-                    f"g_dyn: {avg_gate_dyn:.3f} | "
+                    f"g_dyn: {avg_gate_dyn:.3f}{rdr_str} | "
                     f"KL: {avg_kl:.4f}{vram_str} | "
                     f"Elapsed: {elapsed:.1f}s"
                 )

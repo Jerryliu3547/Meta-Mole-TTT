@@ -48,9 +48,9 @@ SYNTHETIC_MEMORY_CORPUS = [
         "task_name": "inventory_math",
     },
     {
-        "premise": "Employee directory: Alice is stationed in Berlin. Bob is stationed in Tokyo. Charlie is stationed in New York. David is stationed in Sydney.",
+        "premise": "Employee directory: Alice is stationed in Berlin. Bob is stationed in Tokyo. Charlie is stationed in Lisbon. David is stationed in Sydney.",
         "question": "Which city is Charlie stationed in?",
-        "answer": "Charlie is stationed in New York.",
+        "answer": "Charlie is stationed in Lisbon.",
         "task_name": "entity_location",
     },
     {
@@ -362,7 +362,7 @@ def generate_procedural_memory_episodes(num_episodes: int = 800, seed: int = 42)
         "Liam", "Chloe", "Noah", "Emma", "Oliver", "Ava", "Ethan", "Mia",
     ]
     cities_pool = [
-        "Vienna", "Madrid", "Toronto", "Seoul", "Zurich", "Lisbon", "Oslo", "Prague",
+        "Vienna", "Madrid", "Toronto", "Seoul", "Zurich", "Valencia", "Oslo", "Prague",
         "Dublin", "Warsaw", "Helsinki", "Athens", "Brussels", "Geneva", "Milan", "Munich",
         "Montreal", "Boston", "Seattle", "Austin", "Kyoto", "Melbourne", "Auckland", "Cairo",
     ]
