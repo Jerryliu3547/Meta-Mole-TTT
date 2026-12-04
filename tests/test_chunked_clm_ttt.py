@@ -18,6 +18,7 @@ import torch.nn.functional as F
 from src.data.benchmarks import compute_qa_metrics, load_paradigm_a_benchmark
 from src.data.paradigm_a_datamodule import (
     ParadigmADataset,
+    _load_hf_reading_qa_samples,
     create_paradigm_a_episodic_loader,
     format_chunked_clm_support_batch,
     generate_procedural_memory_episodes,
@@ -503,3 +504,174 @@ def test_v3_meta_reader_lossless_surgery_frozen_anchors_and_baseline_isolation()
     for (ar_snap, br_snap), l in zip(reader_snaps, mole.mole_layers):
         assert torch.equal(ar_snap, l.A_reader), "A_reader must stay fixed at test time!"
         assert torch.equal(br_snap, l.B_reader), "B_reader must stay fixed at test time!"
+
+
+def test_v4_passage_dedup_step0_bridge_relu2_and_b_dyn_only():
+    """
+    Verifies all v4 upgrades:
+      1. `_load_hf_reading_qa_samples` shuffles sequential SQuAD-style rows (10 Qs x 5 articles)
+         and returns 5 UNIQUE articles when max_samples=5 (plus graceful overflow when max_samples=7).
+      2. Sparse `dyn_activation='relu2'` maintains lossless t=0 surgery while producing sparse positive
+         dominant activations on `A_dyn @ x`.
+      3. `adapt_only_b_dyn=True` keeps `router_weight`, `router_bias`, `A_dyn`, `A_reader`, and `B_reader`
+         bitwise invariant during inner-loop TTT (`TTTInferenceEngine._adapt_parameters`) while matching
+         `Stage2FOMAMLTrainer._execute_inner_loop` (`b_bridge` == `b_fast`) to < 1e-6.
+      4. `write_bridge_mode='step0_st'` produces finite, bounded, non-zero outer gradients on
+         `router_weight`, `A_dyn`, `A_reader`, `B_reader`, and `raw_eta_B_dyn` (zero 1/eps explosion on
+         sparse `relu2` keys), freezes unused `raw_eta_gate`/`raw_eta_A_dyn`, includes `outer_ortho`,
+         and yields stronger Chunk-0 write-routing gradients than `last_step`.
+    """
+    # 1. Passage deduplication & shuffling test (5 articles x 10 consecutive questions each = 50 rows)
+    mock_squad_rows = []
+    for art_id in range(5):
+        context_str = f"Article {art_id} unique encyclopedic context about topic_{art_id} " + ("detail " * 20)
+        for q_id in range(10):
+            mock_squad_rows.append({
+                "context": context_str,
+                "question": f"What is detail {q_id} in article {art_id}?",
+                "answers": {"text": [f"ans_{art_id}_{q_id}"]},
+            })
+
+    dedup_5 = _load_hf_reading_qa_samples("squad", max_samples=5, seed=42, raw_override=mock_squad_rows)
+    assert len(dedup_5) == 5
+    uniq_contexts = {row["premise"] for row in dedup_5}
+    assert len(uniq_contexts) == 5, f"Expected 5 unique passages, got {len(uniq_contexts)}"
+
+    dedup_7 = _load_hf_reading_qa_samples("squad", max_samples=7, seed=42, raw_override=mock_squad_rows)
+    assert len(dedup_7) == 7 and len({row["premise"] for row in dedup_7}) == 5
+
+    # 2 & 3. Sparse `relu2` keys + trajectory equivalence (`b_bridge` == `TTTInferenceEngine` B_dyn)
+    tok = _DummyTokenizer()
+
+    def _run_bridge_experiment(chunk0_text: str, bridge_mode: str):
+        torch.manual_seed(99)
+        base = _TinyCausalLM(vocab_size=256, d_model=32, num_layers=2)
+        mole = MetaMoLEModel(
+            base_model=base,
+            target_modules=["q_proj", "v_proj", "o_proj"],
+            num_experts=3,
+            rank=4,
+            dyn_rank=32,
+            dyn_activation="relu2",
+            reader_rank=8,
+            reader_scaling=2.0,
+            alpha=0.4,
+            ttt_layer_indices="upper_half",
+        )
+        mole.expand_for_stage2_surgery(
+            freeze_static_experts=True,
+            scratchpad_bias_init=0.8,
+            enable_meta_reader=True,
+        )
+
+        ttt_layer = [l for l in mole.mole_layers if l.is_ttt_layer][0]
+        z_sample = torch.randn(4, 32)
+        act_sample = ttt_layer._apply_dyn_activation(z_sample)
+        pos_energy = act_sample[z_sample > 0].pow(2).mean().item()
+        neg_energy = act_sample[z_sample < 0].pow(2).mean().item()
+        assert pos_energy > 1000.0 * neg_energy, "ReLU2 key activation must suppress negative slots by >1000x energy"
+
+        distractor = " ".join(f"bg_tok_{i}" for i in range(24))
+        premise = f"{chunk0_text} {distractor}"
+        ds = ParadigmADataset(
+            samples=[{"premise": premise, "question": "What is entity?", "answer": "target_val", "task_name": "v4"}],
+            tokenizer=tok,
+            max_length=64,
+            support_mode="chunked_clm",
+            chunk_size=12,
+            chunk_stride=12,
+            max_chunks=3,
+        )
+        ep = ds[0]
+
+        trainer = Stage2FOMAMLTrainer(
+            model=mole,
+            episodes=[ep],
+            inner_steps=4,
+            meta_batch_size=1,
+            total_episodes=1,
+            inner_chunk_batch_size=1,
+            maml_mode="fomaml",
+            inner_opt="adam",
+            accum_chunks=True,
+            surprise_weighting=True,
+            adapt_only_b_dyn=True,
+            write_bridge_mode=bridge_mode,
+        )
+
+        # Verify numerical equivalence between trainer `b_bridge` and inference engine `B_dyn`
+        phi_train = trainer._execute_inner_loop(ep.support_batch)
+        mole.reset_adapted_params()
+        engine = TTTInferenceEngine(
+            model=mole,
+            tokenizer=tok,
+            inner_steps=4,
+            support_mode="chunked_clm",
+            chunk_size=12,
+            chunk_stride=12,
+            max_chunks=3,
+            inner_chunk_batch_size=1,
+            inner_opt="adam",
+            accum_chunks=True,
+            surprise_weighting=True,
+            adapt_only_b_dyn=True,
+        )
+        slow_snaps = [
+            (l.router_weight.detach().clone(), l.router_bias.detach().clone(), l.A_dyn.detach().clone())
+            for l in mole.mole_layers
+            if l.is_ttt_layer
+        ]
+        sup_with_flag = dict(ep.support_batch)
+        sup_with_flag["is_memory"] = torch.tensor(1.0)
+        phi_infer = engine._adapt_parameters(sup_with_flag)
+        for p_tr, p_in in zip(phi_train, phi_infer):
+            assert set(p_tr.keys()) == {"B_dyn"} and set(p_in.keys()) == {"B_dyn"}
+            max_diff = (p_tr["B_dyn"].detach() - p_in["B_dyn"]).abs().max().item()
+            assert max_diff < 1e-6, f"b_bridge and inference B_dyn diverged by {max_diff}"
+        for (rw_s, rb_s, ad_s), l in zip(slow_snaps, [x for x in mole.mole_layers if x.is_ttt_layer]):
+            assert torch.equal(rw_s, l.router_weight)
+            assert torch.equal(rb_s, l.router_bias)
+            assert torch.equal(ad_s, l.A_dyn)
+        mole.reset_adapted_params()
+
+        # Run full episode train step and inspect outer gradients
+        trainer.outer_optimizer.zero_grad()
+        metrics = trainer.train_episode(ep)
+        assert "outer_ortho" in metrics and metrics["outer_ortho"] >= 0.0
+        assert metrics["inner_ce_end"] < metrics["inner_ce_start"]
+
+        for l in mole.mole_layers:
+            assert l.B_reader.grad is not None and torch.isfinite(l.B_reader.grad).all()
+            if l.is_ttt_layer:
+                assert l.raw_eta_gate.grad is None and l.raw_eta_A_dyn.grad is None
+                assert l.raw_eta_B_dyn.grad is not None and torch.isfinite(l.raw_eta_B_dyn.grad).all()
+                assert abs(l.raw_eta_B_dyn.grad.item()) > 0.0
+                assert l.router_weight.grad is not None and torch.isfinite(l.router_weight.grad).all()
+                assert l.A_dyn.grad is not None and torch.isfinite(l.A_dyn.grad).all()
+                assert l.A_dyn.grad.norm().item() < 1e4, "No 1/eps Jacobian explosion allowed!"
+
+        return ttt_layer.router_weight.grad[-1].detach().clone(), ttt_layer.A_dyn.grad.detach().clone()
+
+    rw_s0_a, ad_s0_a = _run_bridge_experiment(" ".join(f"ent_x_{i}" for i in range(12)), "step0_st")
+    rw_s0_b, ad_s0_b = _run_bridge_experiment(" ".join(f"ent_y_{i}" for i in range(12)), "step0_st")
+    rw_ls_a, _ = _run_bridge_experiment(" ".join(f"ent_x_{i}" for i in range(12)), "last_step")
+    rw_ls_b, _ = _run_bridge_experiment(" ".join(f"ent_y_{i}" for i in range(12)), "last_step")
+
+    diff_step0 = (rw_s0_a - rw_s0_b).norm().item()
+    diff_last = (rw_ls_a - rw_ls_b).norm().item()
+    assert diff_step0 > 0.0 and (ad_s0_a - ad_s0_b).norm().item() > 0.0
+    assert diff_step0 > diff_last, (
+        f"Expected Step-0 bridge write-gate sensitivity ({diff_step0:.6e}) > last_step ({diff_last:.6e})"
+    )
+
+
+if __name__ == "__main__":
+    test_chunked_clm_shapes_overlap_and_padding()
+    test_niah_benchmark_and_qa_metrics()
+    test_streaming_minibatch_fomaml_and_ttt_stateless_reset()
+    test_full_maml_receives_gradients_from_first_chunk_and_niah_loader()
+    test_niah_latin_square_and_hash_cot_metrics()
+    test_decoupled_dyn_rank_and_accum_adam_chunk0_grads()
+    test_v3_meta_reader_lossless_surgery_frozen_anchors_and_baseline_isolation()
+    test_v4_passage_dedup_step0_bridge_relu2_and_b_dyn_only()
+    print("All Paradigm A Chunked CLM + v4 tests passed successfully!")

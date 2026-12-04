@@ -47,6 +47,7 @@ class MetaMoLEModel(nn.Module):
         router_temp: float = 1.0,
         ttt_layer_indices: Union[str, List[int]] = "all",
         dyn_rank: Optional[int] = None,
+        dyn_activation: str = "identity",
         reader_rank: int = 16,
         reader_scaling: float = 2.0,
     ):
@@ -55,6 +56,7 @@ class MetaMoLEModel(nn.Module):
         self.num_experts = num_experts
         self.rank = rank
         self.dyn_rank = int(dyn_rank) if dyn_rank is not None else rank
+        self.dyn_activation = (dyn_activation or "identity").strip().lower()
         self.reader_rank = int(reader_rank)
         self.reader_scaling = float(reader_scaling)
         self.alpha = alpha
@@ -132,6 +134,7 @@ class MetaMoLEModel(nn.Module):
                     router_temp=self.router_temp,
                     is_ttt_layer=is_ttt,
                     dyn_rank=self.dyn_rank,
+                    dyn_activation=self.dyn_activation,
                     reader_rank=self.reader_rank,
                     reader_scaling=self.reader_scaling,
                 )
@@ -326,6 +329,7 @@ class MetaMoLEModel(nn.Module):
             "num_experts": self.num_experts,
             "rank": self.rank,
             "dyn_rank": self.dyn_rank,
+            "dyn_activation": self.dyn_activation,
             "reader_rank": self.reader_rank,
             "reader_scaling": self.reader_scaling,
             "alpha": self.alpha,

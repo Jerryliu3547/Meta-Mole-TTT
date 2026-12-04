@@ -46,6 +46,7 @@ class TTTInferenceEngine:
         inner_opt: str = "adam",
         accum_chunks: bool = True,
         surprise_weighting: bool = True,
+        adapt_only_b_dyn: bool = True,
         use_memory_eta_floor: bool = False,
         device: Optional[torch.device] = None,
     ):
@@ -63,6 +64,7 @@ class TTTInferenceEngine:
         self.inner_opt = (inner_opt or "adam").strip().lower()
         self.accum_chunks = bool(accum_chunks)
         self.surprise_weighting = bool(surprise_weighting)
+        self.adapt_only_b_dyn = bool(adapt_only_b_dyn)
         self.use_memory_eta_floor = use_memory_eta_floor
         self.ad_hoc_eta: Optional[float] = None
         self.last_adaptation_stats: Dict[str, float] = {}
@@ -151,6 +153,128 @@ class TTTInferenceEngine:
         num_mini_batches = len(chunk_slices)
         total_inner_steps = self.inner_steps if self.accum_chunks else max(self.inner_steps, num_mini_batches)
 
+        beta1 = 0.6 if self.inner_opt == "adam" else 0.5
+        beta2 = 0.98
+        inner_ce_start: Optional[float] = None
+        inner_ce_end: float = 0.0
+        gate_dyn_vals: List[float] = []
+
+        # Fast-path v4 mode: Adapt ONLY B_dyn at test time (router, A_dyn, and Meta-Reader remain bitwise fixed)
+        if self.adapt_only_b_dyn:
+            self.model.reset_adapted_params()
+            ttt_layers = [layer for layer in self.model.mole_layers if layer.is_ttt_layer]
+            b_phi = [torch.zeros_like(l.B_dyn).requires_grad_(True) for l in ttt_layers]
+            m_b = [torch.zeros_like(l.B_dyn) for l in ttt_layers]
+            v_b = [torch.zeros_like(l.B_dyn) for l in ttt_layers]
+
+            for step_t in range(total_inner_steps):
+                if total_inner_steps > 1:
+                    cos_decay = 0.50 + 0.50 * 0.5 * (1.0 + math.cos(math.pi * step_t / (total_inner_steps - 1)))
+                else:
+                    cos_decay = 1.0
+
+                step_phi = [
+                    {
+                        "router_weight": layer.router_weight.detach(),
+                        "router_bias": layer.router_bias.detach(),
+                        "A_dyn": layer.A_dyn.detach(),
+                        "B_dyn": b_phi[t_i],
+                    }
+                    for t_i, layer in enumerate(ttt_layers)
+                ]
+                self.model.set_adapted_params(step_phi)
+
+                active_etas: List[torch.Tensor] = []
+                for layer in ttt_layers:
+                    if self.ad_hoc_eta is not None:
+                        active_etas.append(torch.tensor(self.ad_hoc_eta * cos_decay, device=self.device))
+                    elif self.use_memory_eta_floor and "is_memory" in support_tensors:
+                        active_etas.append(torch.clamp(F.softplus(layer.raw_eta_B_dyn).detach(), min=0.18) * cos_decay)
+                    else:
+                        active_etas.append(F.softplus(layer.raw_eta_B_dyn).detach() * cos_decay)
+
+                mb_indices = list(range(num_mini_batches)) if self.accum_chunks else [step_t % num_mini_batches]
+                denom_mb = float(len(mb_indices))
+                accum_grads: List[Optional[torch.Tensor]] = [None] * len(b_phi)
+                step_ce_sum = 0.0
+
+                for mb_idx in mb_indices:
+                    c_start, c_end = chunk_slices[mb_idx]
+                    mb_input_ids = input_ids[c_start:c_end]
+                    mb_mask = attention_mask[c_start:c_end]
+                    mb_labels = labels[c_start:c_end]
+
+                    if self.surprise_weighting and "is_memory" in support_tensors:
+                        output = self.model(input_ids=mb_input_ids, attention_mask=mb_mask)
+                        loss_ce = compute_surprise_weighted_clm_loss(output.logits, mb_labels)
+                    else:
+                        output = self.model(input_ids=mb_input_ids, attention_mask=mb_mask, labels=mb_labels)
+                        loss_ce = output.loss
+
+                    step_ce_sum += float(loss_ce.detach().item())
+
+                    for l_idx, layer in enumerate(self.model.mole_layers):
+                        if layer.is_ttt_layer and l_idx < len(output.router_gates_list):
+                            g_layer = output.router_gates_list[l_idx]
+                            if g_layer.shape[-1] > layer.num_experts:
+                                gate_dyn_vals.append(float(g_layer[..., layer.num_experts].detach().mean().item()))
+
+                    mb_loss = loss_ce / denom_mb
+                    grads = torch.autograd.grad(mb_loss, b_phi, allow_unused=True)
+                    for g_i, g_val in enumerate(grads):
+                        if g_val is not None:
+                            g_det = g_val.detach()
+                            accum_grads[g_i] = g_det if accum_grads[g_i] is None else (accum_grads[g_i] + g_det)
+
+                mean_step_ce = step_ce_sum / denom_mb
+                if inner_ce_start is None:
+                    inner_ce_start = mean_step_ce
+                inner_ce_end = mean_step_ce
+
+                step_scale = 0.25 if mean_step_ce < 0.08 else 1.0
+
+                for t_i in range(len(ttt_layers)):
+                    p_curr = b_phi[t_i]
+                    eta = active_etas[t_i] * step_scale
+                    g = accum_grads[t_i]
+                    if g is None:
+                        g = torch.zeros_like(p_curr)
+
+                    m_prev = m_b[t_i]
+                    v_prev = v_b[t_i]
+
+                    if self.inner_opt == "adam":
+                        m_next = beta1 * m_prev + (1.0 - beta1) * g
+                        v_next = beta2 * v_prev + (1.0 - beta2) * (g ** 2)
+                        m_hat = m_next / (1.0 - (beta1 ** (step_t + 1)))
+                        v_hat = v_next / (1.0 - (beta2 ** (step_t + 1)))
+                        rms_g = torch.sqrt(torch.mean(g ** 2))
+                        denom = torch.maximum(torch.sqrt(v_hat), 0.25 * rms_g) + 1e-6
+                        raw_adam = m_hat / denom
+                        adam_norm = torch.norm(raw_adam, p="fro") + 1e-6
+                        step_dir = raw_adam / adam_norm
+                        m_b[t_i] = m_next
+                        v_b[t_i] = v_next
+                        b_phi[t_i] = (p_curr.detach() - eta * step_dir).detach().requires_grad_(True)
+                    else:
+                        g_norm = torch.norm(g, p="fro") + 1e-6
+                        g_unit = g / g_norm
+                        v_next = beta1 * m_prev + (1.0 - beta1) * g_unit
+                        v_next_norm = torch.norm(v_next, p="fro") + 1e-6
+                        v_clipped = torch.clamp(v_next / v_next_norm, -self.grad_clip, self.grad_clip)
+                        m_b[t_i] = v_next
+                        b_phi[t_i] = (p_curr.detach() - eta * v_clipped).detach().requires_grad_(True)
+
+            self.last_adaptation_stats = {
+                "inner_ce_start": inner_ce_start if inner_ce_start is not None else 0.0,
+                "inner_ce_end": inner_ce_end,
+                "num_chunks": float(num_chunks),
+                "total_steps": float(total_inner_steps),
+                "mean_gate_dyn": sum(gate_dyn_vals) / max(1, len(gate_dyn_vals)),
+            }
+            return [{"B_dyn": b.detach()} for b in b_phi]
+
+        # Legacy all-param inner adaptation path (adapt_only_b_dyn=False)
         # Step 0: Record reference routing distribution per chunk mini-batch (constant VRAM)
         ref_gates_cache: Dict[int, List[torch.Tensor]] = {}
         with torch.no_grad():
@@ -187,12 +311,6 @@ class TTTInferenceEngine:
                 "A_dyn": torch.zeros_like(layer.A_dyn),
                 "B_dyn": torch.zeros_like(layer.B_dyn),
             })
-
-        beta1 = 0.6 if self.inner_opt == "adam" else 0.5
-        beta2 = 0.98
-        inner_ce_start: Optional[float] = None
-        inner_ce_end: float = 0.0
-        gate_dyn_vals: List[float] = []
 
         for step_t in range(total_inner_steps):
             self.model.set_adapted_params(current_phi)
@@ -319,7 +437,9 @@ class TTTInferenceEngine:
                         v_next = beta2 * v_prev + (1.0 - beta2) * (g ** 2)
                         m_hat = m_next / (1.0 - (beta1 ** (step_t + 1)))
                         v_hat = v_next / (1.0 - (beta2 ** (step_t + 1)))
-                        raw_adam = m_hat / (torch.sqrt(v_hat) + 1e-6)
+                        rms_g = torch.sqrt(torch.mean(g ** 2))
+                        denom = torch.maximum(torch.sqrt(v_hat), 0.25 * rms_g) + 1e-6
+                        raw_adam = m_hat / denom
                         adam_norm = torch.norm(raw_adam, p="fro") + 1e-6
                         step_dir = raw_adam / adam_norm
                         m_phi[ttt_i][key] = m_next

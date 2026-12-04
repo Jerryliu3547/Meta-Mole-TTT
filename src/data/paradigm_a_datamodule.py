@@ -561,21 +561,48 @@ _DISTRACTOR_PARAGRAPHS = [
 ]
 
 
+def _iter_shuffled_rows(raw, seed: int = 42):
+    """Deterministically shuffles an HF Dataset or iterable of rows without mutating input."""
+    if hasattr(raw, "shuffle"):
+        return raw.shuffle(seed=seed)
+    rows = list(raw)
+    random.Random(seed).shuffle(rows)
+    return rows
+
+
 def _load_hf_reading_qa_samples(
     dataset_key: str,
     max_samples: int,
+    seed: int = 42,
+    raw_override=None,
 ) -> List[Dict[str, str]]:
-    """Loads real reading-comprehension / multi-hop QA episodes from Hugging Face."""
-    from datasets import load_dataset
-
+    """
+    Loads real reading-comprehension / multi-hop QA episodes from Hugging Face.
+    Deterministically shuffles rows and deduplicates by passage prefix on Pass 1
+    so Stage 2 sees 1 question per unique article across diverse topics.
+    """
     out: List[Dict[str, str]] = []
+    overflow: List[Dict[str, str]] = []
+    seen_premises: set = set()
     key = dataset_key.lower()
 
+    def _record_item(item: Dict[str, str]) -> bool:
+        sig = " ".join(item["premise"].split())[:300].lower()
+        if sig not in seen_premises:
+            seen_premises.add(sig)
+            out.append(item)
+            return len(out) >= max_samples
+        if len(overflow) < max_samples:
+            overflow.append(item)
+        return False
+
     if key in ("hotpotqa", "hotpot_qa"):
-        raw = load_dataset("hotpotqa/hotpot_qa", "distractor", split="train")
-        for idx, row in enumerate(raw):
-            if len(out) >= max_samples:
-                break
+        if raw_override is None:
+            from datasets import load_dataset
+            raw = load_dataset("hotpotqa/hotpot_qa", "distractor", split="train")
+        else:
+            raw = raw_override
+        for idx, row in enumerate(_iter_shuffled_rows(raw, seed=seed)):
             titles = row.get("context", {}).get("title", [])
             sents_list = row.get("context", {}).get("sentences", [])
             paragraphs = []
@@ -585,45 +612,55 @@ def _load_hf_reading_qa_samples(
             question = (row.get("question") or "").strip()
             answer = (row.get("answer") or "").strip()
             if premise and question and answer:
-                out.append({
+                if _record_item({
                     "premise": premise,
                     "question": question,
                     "answer": answer,
                     "task_name": f"hotpotqa_train_{idx}",
-                })
+                }):
+                    break
     elif key == "squad":
-        raw = load_dataset("rajpurkar/squad", split="train")
-        for idx, row in enumerate(raw):
-            if len(out) >= max_samples:
-                break
+        if raw_override is None:
+            from datasets import load_dataset
+            raw = load_dataset("rajpurkar/squad", split="train")
+        else:
+            raw = raw_override
+        for idx, row in enumerate(_iter_shuffled_rows(raw, seed=seed)):
             premise = (row.get("context") or "").strip()
             question = (row.get("question") or "").strip()
             ans_texts = row.get("answers", {}).get("text", [])
             answer = ans_texts[0].strip() if ans_texts else ""
             if premise and question and answer:
-                out.append({
+                if _record_item({
                     "premise": premise,
                     "question": question,
                     "answer": answer,
                     "task_name": f"squad_train_{idx}",
-                })
+                }):
+                    break
     else:
-        raw = load_dataset(dataset_key, split="train")
+        if raw_override is None:
+            from datasets import load_dataset
+            raw = load_dataset(dataset_key, split="train")
+        else:
+            raw = raw_override
         factual_prefixes = ("what", "which", "who", "where", "when", "how much", "how many")
-        for idx, ex in enumerate(raw):
-            if len(out) >= max_samples:
-                break
+        for idx, ex in enumerate(_iter_shuffled_rows(raw, seed=seed)):
             premise = (ex.get("context") or ex.get("input") or "").strip()
             question = (ex.get("question") or ex.get("instruction") or ex.get("prompt") or "").strip()
             answer = (ex.get("answer") or ex.get("output") or ex.get("response") or "").strip()
             if premise and question and answer and len(premise) >= 40:
                 if "context" in ex or question.lower().startswith(factual_prefixes):
-                    out.append({
+                    if _record_item({
                         "premise": premise,
                         "question": question,
                         "answer": answer,
                         "task_name": f"context_qa_{idx}",
-                    })
+                    }):
+                        break
+
+    if len(out) < max_samples and overflow:
+        out.extend(overflow[: max_samples - len(out)])
     return out
 
 
@@ -696,8 +733,9 @@ def create_paradigm_a_episodic_loader(
         for key, quota in [("hotpotqa", num_episodes // 2), ("squad", num_episodes // 3)]:
             try:
                 loaded = _load_hf_reading_qa_samples(key, max_samples=max(1, quota))
+                uniq_p = len({" ".join(x["premise"].split())[:300].lower() for x in loaded})
                 samples.extend(loaded)
-                print(f"[Paradigm A Data] Loaded {len(loaded)} real QA episodes from {key}.")
+                print(f"[Paradigm A Data] Loaded {len(loaded)} real QA episodes ({uniq_p} unique passages) from {key}.")
             except Exception as e:
                 print(f"[Paradigm A Data] Note: Skipping {key} ({e}).")
         remaining = max(num_episodes // 4, num_episodes - len(samples))
@@ -706,8 +744,9 @@ def create_paradigm_a_episodic_loader(
     elif ds_spec.lower() != "synthetic":
         try:
             loaded = _load_hf_reading_qa_samples(ds_spec, max_samples=num_episodes)
+            uniq_p = len({" ".join(x["premise"].split())[:300].lower() for x in loaded})
             samples.extend(loaded)
-            print(f"[Paradigm A Data] Loaded {len(loaded)} QA episodes from {ds_spec}.")
+            print(f"[Paradigm A Data] Loaded {len(loaded)} QA episodes ({uniq_p} unique passages) from {ds_spec}.")
         except Exception as e:
             print(f"[Paradigm A Data] Note: Falling back to distractor-padded procedural corpus ({e}).")
         if len(samples) < num_episodes:
@@ -717,13 +756,16 @@ def create_paradigm_a_episodic_loader(
         proc = generate_procedural_memory_episodes(num_episodes=num_episodes)
         samples.extend(_wrap_with_distractors(proc, haystack_tokens=haystack_tokens) if support_mode == "chunked_clm" else proc)
 
+    random.Random(101).shuffle(samples)
+    if len(samples) > num_episodes:
+        samples = samples[:num_episodes]
+
     print(
         f"[Paradigm A Data] Prepared {len(samples)} episodes "
         f"(dataset={ds_spec}, support_mode={support_mode}, chunk_size={chunk_size}, "
         f"stride={chunk_stride}, haystack_tokens={haystack_tokens})."
     )
 
-    random.Random(101).shuffle(samples)
     dataset = ParadigmADataset(
         samples=samples,
         tokenizer=tokenizer,

@@ -67,6 +67,8 @@ class Stage2FOMAMLTrainer:
         inner_opt: str = "adam",
         accum_chunks: bool = True,
         surprise_weighting: bool = True,
+        adapt_only_b_dyn: bool = True,
+        write_bridge_mode: str = "step0_st",
         inner_grad_clip: float = 1.0,
         outer_grad_clip: float = 1.0,
         logging_episodes: int = 10,
@@ -91,6 +93,10 @@ class Stage2FOMAMLTrainer:
             raise ValueError(f"Unsupported inner_opt='{inner_opt}'. Choose 'adam' or 'sgd'.")
         self.accum_chunks = bool(accum_chunks)
         self.surprise_weighting = bool(surprise_weighting)
+        self.adapt_only_b_dyn = bool(adapt_only_b_dyn)
+        self.write_bridge_mode = (write_bridge_mode or "step0_st").strip().lower()
+        if self.write_bridge_mode not in ("step0_st", "last_step"):
+            raise ValueError(f"Unsupported write_bridge_mode='{write_bridge_mode}'. Choose 'step0_st' or 'last_step'.")
         self.inner_grad_clip = inner_grad_clip
         self._last_inner_stats: Dict[str, float] = {}
         self.outer_grad_clip = outer_grad_clip
@@ -127,7 +133,12 @@ class Stage2FOMAMLTrainer:
                 reader_meta_params.extend([layer.A_reader, layer.B_reader])
             if layer.is_ttt_layer:
                 scratchpad_meta_params.append(layer.A_dyn)
-                eta_meta_params.extend([layer.raw_eta_gate, layer.raw_eta_A_dyn, layer.raw_eta_B_dyn])
+                if self.adapt_only_b_dyn:
+                    layer.raw_eta_gate.requires_grad = False
+                    layer.raw_eta_A_dyn.requires_grad = False
+                    eta_meta_params.append(layer.raw_eta_B_dyn)
+                else:
+                    eta_meta_params.extend([layer.raw_eta_gate, layer.raw_eta_A_dyn, layer.raw_eta_B_dyn])
 
         param_groups = [
             {"params": gate_meta_params, "lr": meta_lr_gate, "weight_decay": 0.0},
@@ -167,6 +178,164 @@ class Stage2FOMAMLTrainer:
         num_mini_batches = len(chunk_slices)
         total_inner_steps = self.inner_steps if self.accum_chunks else max(self.inner_steps, num_mini_batches)
 
+        beta1 = 0.6 if self.inner_opt == "adam" else 0.5
+        beta2 = 0.98
+        is_full_maml = (self.maml_mode == "full")
+        inner_ce_start: Optional[float] = None
+        inner_ce_end: float = 0.0
+        gate_dyn_vals: List[float] = []
+
+        # Fast-path v4 mode: Adapt ONLY B_dyn in the inner loop (A_dyn, router, Meta-Reader are pure outer slow weights)
+        if self.adapt_only_b_dyn:
+            self.model.reset_adapted_params()
+            ttt_layers = [layer for layer in self.model.mole_layers if layer.is_ttt_layer]
+            num_ttt = max(1, len(ttt_layers))
+            b_fast = [torch.zeros_like(l.B_dyn).requires_grad_(True) for l in ttt_layers]
+            b_bridge = [torch.zeros_like(l.B_dyn) for l in ttt_layers]
+            m_b = [torch.zeros_like(l.B_dyn) for l in ttt_layers]
+            v_b = [torch.zeros_like(l.B_dyn) for l in ttt_layers]
+
+            for step_t in range(total_inner_steps):
+                is_first_step = (step_t == 0)
+                is_last_step = (step_t == total_inner_steps - 1)
+                if is_full_maml:
+                    retain_step_graph = True
+                elif self.write_bridge_mode == "step0_st":
+                    retain_step_graph = is_first_step
+                else:
+                    retain_step_graph = is_last_step
+
+                if total_inner_steps > 1:
+                    cos_decay = 0.50 + 0.50 * 0.5 * (1.0 + math.cos(math.pi * step_t / (total_inner_steps - 1)))
+                else:
+                    cos_decay = 1.0
+
+                step_phi: List[Dict[str, torch.Tensor]] = []
+                active_b_tensors: List[torch.Tensor] = []
+                for t_i, layer in enumerate(ttt_layers):
+                    if is_full_maml and step_t > 0:
+                        b_in = b_bridge[t_i]
+                    elif retain_step_graph:
+                        b_in = b_fast[t_i].detach().requires_grad_(True)
+                    else:
+                        b_in = b_fast[t_i]
+
+                    active_b_tensors.append(b_in)
+                    if retain_step_graph:
+                        # Live router_weight, router_bias, and A_dyn so Step-0 (or Full MAML) differentiates into them
+                        step_phi.append({"B_dyn": b_in})
+                    else:
+                        # Detach slow weights on non-bridged steps so zero second-order graph is constructed
+                        step_phi.append({
+                            "router_weight": layer.router_weight.detach(),
+                            "router_bias": layer.router_bias.detach(),
+                            "A_dyn": layer.A_dyn.detach(),
+                            "B_dyn": b_in,
+                        })
+
+                self.model.set_adapted_params(step_phi)
+
+                mb_indices = list(range(num_mini_batches)) if self.accum_chunks else [step_t % num_mini_batches]
+                denom_mb = float(len(mb_indices))
+                accum_grads: List[Optional[torch.Tensor]] = [None] * len(active_b_tensors)
+                step_ce_sum = 0.0
+
+                sdpa_ctx = _math_sdpa_context() if retain_step_graph else nullcontext()
+                self.model.set_detach_reader(not retain_step_graph)
+                try:
+                    with sdpa_ctx:
+                        for mb_idx in mb_indices:
+                            c_start, c_end = chunk_slices[mb_idx]
+                            mb_input_ids = s_input_ids[c_start:c_end]
+                            mb_mask = s_mask[c_start:c_end]
+                            mb_labels = s_labels[c_start:c_end]
+
+                            if self.surprise_weighting:
+                                s_out = self.model(input_ids=mb_input_ids, attention_mask=mb_mask)
+                                s_ce_loss = compute_surprise_weighted_clm_loss(s_out.logits, mb_labels)
+                            else:
+                                s_out = self.model(input_ids=mb_input_ids, attention_mask=mb_mask, labels=mb_labels)
+                                s_ce_loss = s_out.loss
+
+                            step_ce_sum += float(s_ce_loss.detach().item())
+
+                            for l_idx, layer in enumerate(self.model.mole_layers):
+                                if layer.is_ttt_layer and l_idx < len(s_out.router_gates_list):
+                                    g_layer = s_out.router_gates_list[l_idx]
+                                    if g_layer.shape[-1] > layer.num_experts:
+                                        gate_dyn_vals.append(float(g_layer[..., layer.num_experts].detach().mean().item()))
+
+                            mb_loss = s_ce_loss / denom_mb
+                            mb_grads = torch.autograd.grad(
+                                mb_loss,
+                                active_b_tensors,
+                                create_graph=retain_step_graph,
+                                allow_unused=True,
+                            )
+                            for g_i, g_val in enumerate(mb_grads):
+                                if g_val is not None:
+                                    g_to_add = g_val if retain_step_graph else g_val.detach()
+                                    accum_grads[g_i] = g_to_add if accum_grads[g_i] is None else (accum_grads[g_i] + g_to_add)
+                finally:
+                    self.model.set_detach_reader(False)
+
+                mean_step_ce = step_ce_sum / denom_mb
+                if inner_ce_start is None:
+                    inner_ce_start = mean_step_ce
+                inner_ce_end = mean_step_ce
+
+                for t_i, layer in enumerate(ttt_layers):
+                    eta_curr = F.softplus(layer.raw_eta_B_dyn) * cos_decay
+                    g_curr = accum_grads[t_i]
+                    if g_curr is None:
+                        g_curr = torch.zeros_like(layer.B_dyn)
+
+                    m_prev = m_b[t_i]
+                    v_prev = v_b[t_i]
+
+                    if self.inner_opt == "adam":
+                        g_in = g_curr if retain_step_graph else g_curr.detach()
+                        m_next = beta1 * m_prev + (1.0 - beta1) * g_in
+                        v_next = beta2 * v_prev + (1.0 - beta2) * (g_curr.detach() ** 2)
+                        m_hat = m_next / (1.0 - (beta1 ** (step_t + 1)))
+                        v_hat = v_next / (1.0 - (beta2 ** (step_t + 1)))
+                        # RMS floor prevents Step-0 SignSGD noise & 1/eps second-order Jacobian explosion on sparse slots
+                        rms_g = torch.sqrt(torch.mean(g_curr.detach() ** 2))
+                        denom = torch.maximum(torch.sqrt(v_hat), 0.25 * rms_g) + 1e-6
+                        raw_adam = m_hat / denom
+                        adam_norm = torch.norm(raw_adam.detach(), p="fro") + 1e-6
+                        step_dir = raw_adam / adam_norm
+
+                        m_b[t_i] = m_next if is_full_maml else m_next.detach()
+                        v_b[t_i] = v_next.detach()
+                    else:
+                        g_norm = torch.norm(g_curr.detach(), p="fro") + 1e-6
+                        g_in = (g_curr / g_norm) if retain_step_graph else (g_curr.detach() / g_norm)
+                        v_live = beta1 * m_prev + (1.0 - beta1) * g_in
+                        v_live_norm = torch.norm(v_live.detach(), p="fro") + 1e-6
+                        step_dir = torch.clamp(v_live / v_live_norm, -self.inner_grad_clip, self.inner_grad_clip)
+                        m_b[t_i] = v_live if is_full_maml else v_live.detach()
+
+                    if is_full_maml:
+                        b_bridge[t_i] = b_bridge[t_i] - eta_curr * step_dir
+                        b_fast[t_i] = b_bridge[t_i]
+                    elif retain_step_graph:
+                        b_bridge[t_i] = b_bridge[t_i] - eta_curr * step_dir
+                        b_fast[t_i] = (b_fast[t_i].detach() - eta_curr.detach() * step_dir.detach()).requires_grad_(True)
+                    else:
+                        # Keep scalar eta_curr attached for exact K-step step-size gradient with O(1) memory
+                        b_bridge[t_i] = b_bridge[t_i] - eta_curr * step_dir.detach()
+                        b_fast[t_i] = (b_fast[t_i].detach() - eta_curr.detach() * step_dir.detach()).requires_grad_(True)
+
+            self._last_inner_stats = {
+                "inner_ce_start": inner_ce_start if inner_ce_start is not None else 0.0,
+                "inner_ce_end": inner_ce_end,
+                "mean_gate_dyn": sum(gate_dyn_vals) / max(1, len(gate_dyn_vals)),
+                "total_inner_steps": float(total_inner_steps),
+            }
+            return [{"B_dyn": b_bridge[t_i]} for t_i in range(len(ttt_layers))]
+
+        # Legacy all-param inner adaptation path (adapt_only_b_dyn=False)
         # Step 0: Record reference routing distribution per chunk mini-batch (constant VRAM)
         ref_gates_cache: Dict[int, List[torch.Tensor]] = {}
         with torch.no_grad():
@@ -203,13 +372,6 @@ class Stage2FOMAMLTrainer:
                 "A_dyn": torch.zeros_like(layer.A_dyn),
                 "B_dyn": torch.zeros_like(layer.B_dyn),
             })
-
-        beta1 = 0.6 if self.inner_opt == "adam" else 0.5
-        beta2 = 0.98
-        is_full_maml = (self.maml_mode == "full")
-        inner_ce_start: Optional[float] = None
-        inner_ce_end: float = 0.0
-        gate_dyn_vals: List[float] = []
 
         for step_t in range(total_inner_steps):
             is_last_step = (step_t == total_inner_steps - 1)
@@ -356,7 +518,9 @@ class Stage2FOMAMLTrainer:
                         v_next = beta2 * v_prev + (1.0 - beta2) * (g_curr.detach() ** 2)
                         m_hat = m_next / (1.0 - (beta1 ** (step_t + 1)))
                         v_hat = v_next / (1.0 - (beta2 ** (step_t + 1)))
-                        raw_adam = m_hat / (torch.sqrt(v_hat) + 1e-6)
+                        rms_g = torch.sqrt(torch.mean(g_curr.detach() ** 2))
+                        denom = torch.maximum(torch.sqrt(v_hat), 0.25 * rms_g) + 1e-6
+                        raw_adam = m_hat / denom
                         # Frobenius-match to unit norm 1.0 so softplus(raw_eta) is 100% scale-safe
                         adam_norm = torch.norm(raw_adam.detach(), p="fro") + 1e-6
                         step_dir = raw_adam / adam_norm
@@ -438,12 +602,24 @@ class Stage2FOMAMLTrainer:
                     g_k, g_ref, num_static_experts=num_static
                 )
 
+            # Outer dynamic-static subspace orthogonality (active when A_dyn is frozen in inner loop)
+            outer_ortho = torch.tensor(0.0, device=self.device)
+            if self.adapt_only_b_dyn and self.gamma_ortho > 0.0:
+                ttt_cnt = 0
+                for layer in self.model.mole_layers:
+                    if layer.is_ttt_layer:
+                        outer_ortho = outer_ortho + compute_dynamic_orthogonality_loss(layer.A_dyn, layer.A_static)
+                        ttt_cnt += 1
+                if ttt_cnt > 0:
+                    outer_ortho = outer_ortho / ttt_cnt
+
             # Contrastive memory margin: encourage adapted model to strictly beat unadapted reference
             margin_loss = F.relu(outer_ce - ref_ce + 0.15)
             outer_loss = (
                 outer_ce
                 + 0.25 * margin_loss
                 + self.lambda_kl * (outer_kl / max(1, len(q_out.router_gates_list)))
+                + self.gamma_ortho * outer_ortho
             )
 
             # Backward on outer loss (accumulate)
@@ -456,6 +632,7 @@ class Stage2FOMAMLTrainer:
             "outer_ce": outer_ce.item(),
             "ref_ce": ref_ce.item(),
             "outer_kl": outer_kl.item(),
+            "outer_ortho": outer_ortho.item(),
             "outer_loss": outer_loss.item(),
             "inner_ce_start": self._last_inner_stats.get("inner_ce_start", 0.0),
             "inner_ce_end": self._last_inner_stats.get("inner_ce_end", 0.0),
@@ -481,6 +658,7 @@ class Stage2FOMAMLTrainer:
 
         print(
             f"[Stage 2 Trainer] Starting {self.maml_mode.upper()} meta-training "
+            f"(bridge={self.write_bridge_mode}, only_B_dyn={self.adapt_only_b_dyn}) "
             f"for {num_episodes} episodes (inner_chunk_bs={self.inner_chunk_batch_size})..."
         )
 

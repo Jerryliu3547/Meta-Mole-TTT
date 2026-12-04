@@ -22,6 +22,12 @@ class ParameterFreeRMSNorm(nn.Module):
         super().__init__()
         self.eps = eps
 
+    def _apply_dyn_activation(self, z: torch.Tensor) -> torch.Tensor:
+        """Applies optional C^1 sparse squared-ReLU key activation with tiny SiLU dead-slot recovery."""
+        if self.dyn_activation == "relu2":
+            return F.relu(z).pow(2) + 0.01 * F.silu(z)
+        return z
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         variance = x.pow(2).mean(-1, keepdim=True)
         return x * torch.rsqrt(variance + self.eps)
@@ -46,6 +52,7 @@ class MetaMoLELinear(nn.Module):
         router_temp: float = 1.0,
         is_ttt_layer: bool = True,
         dyn_rank: Optional[int] = None,
+        dyn_activation: str = "identity",
         reader_rank: int = 16,
         reader_scaling: float = 2.0,
     ):
@@ -55,6 +62,9 @@ class MetaMoLELinear(nn.Module):
         self.num_experts = num_experts
         self.rank = rank
         self.dyn_rank = int(dyn_rank) if dyn_rank is not None else rank
+        self.dyn_activation = (dyn_activation or "identity").strip().lower()
+        if self.dyn_activation not in ("identity", "relu2"):
+            raise ValueError(f"Unsupported dyn_activation='{dyn_activation}'. Choose 'identity' or 'relu2'.")
         self.reader_rank = int(reader_rank)
         self.scaling = alpha / rank
         self.dyn_scaling = math.sqrt(self.out_features / 896.0) * 1.2
@@ -232,6 +242,12 @@ class MetaMoLELinear(nn.Module):
             with torch.no_grad():
                 self.B_dyn.zero_()
 
+    def _apply_dyn_activation(self, z: torch.Tensor) -> torch.Tensor:
+        """Applies optional C^1 sparse squared-ReLU key activation with tiny SiLU dead-slot recovery."""
+        if self.dyn_activation == "relu2":
+            return F.relu(z).pow(2) + 0.01 * F.silu(z)
+        return z
+
     def forward(
         self,
         x: torch.Tensor,
@@ -293,18 +309,22 @@ class MetaMoLELinear(nn.Module):
         if not self.is_ttt_layer:
             return total_out, logits, gates
 
-        # Dynamic Scratchpad (TTT layers only)
-        if self._adapted_params is not None and "A_dyn" in self._adapted_params:
-            curr_A_dyn = self._adapted_params["A_dyn"]
-            curr_B_dyn = self._adapted_params["B_dyn"]
-        else:
-            curr_A_dyn = self.A_dyn
-            curr_B_dyn = self.B_dyn
+        # Dynamic Scratchpad (TTT layers only) — decouple A_dyn and B_dyn lookups for B_dyn-only TTT
+        curr_A_dyn = (
+            self._adapted_params["A_dyn"]
+            if (self._adapted_params is not None and "A_dyn" in self._adapted_params)
+            else self.A_dyn
+        )
+        curr_B_dyn = (
+            self._adapted_params["B_dyn"]
+            if (self._adapted_params is not None and "B_dyn" in self._adapted_params)
+            else self.B_dyn
+        )
 
         curr_A_dyn = curr_A_dyn.to(x.dtype) if curr_A_dyn.dtype != x.dtype else curr_A_dyn
         curr_B_dyn = curr_B_dyn.to(x.dtype) if curr_B_dyn.dtype != x.dtype else curr_B_dyn
 
-        dyn_hidden = self.expert_norm(F.linear(x, curr_A_dyn))  # [..., r_dyn] unit-RMS key activation
+        dyn_hidden = self.expert_norm(self._apply_dyn_activation(F.linear(x, curr_A_dyn)))  # [..., r_dyn]
         dyn_out = F.linear(dyn_hidden, curr_B_dyn)  # [..., d_out]
         routed_dyn = gate_dyn * dyn_out
 

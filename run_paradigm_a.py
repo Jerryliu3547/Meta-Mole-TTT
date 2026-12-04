@@ -64,6 +64,7 @@ def build_model_and_tokenizer(cfg: Dict[str, Any], device: torch.device):
         num_experts=model_cfg.get("num_experts", 3),
         rank=model_cfg.get("rank", 8),
         dyn_rank=model_cfg.get("dyn_rank"),
+        dyn_activation=model_cfg.get("dyn_activation", "identity"),
         reader_rank=model_cfg.get("reader_rank", 16),
         reader_scaling=float(model_cfg.get("reader_scaling", 2.0)),
         alpha=model_cfg.get("alpha", 0.4),
@@ -174,6 +175,8 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
 
     support_mode = s2_cfg.get("support_mode", "chunked_clm")
     maml_mode = s2_cfg.get("maml_mode", "fomaml")
+    write_bridge_mode = s2_cfg.get("write_bridge_mode", "step0_st")
+    adapt_only_b_dyn = bool(s2_cfg.get("adapt_only_b_dyn", True))
     inner_opt = s2_cfg.get("inner_opt", "adam")
     accum_chunks = bool(s2_cfg.get("accum_chunks", True))
     surprise_weighting = bool(s2_cfg.get("surprise_weighting", True))
@@ -213,6 +216,8 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
         inner_opt=inner_opt,
         accum_chunks=accum_chunks,
         surprise_weighting=surprise_weighting,
+        adapt_only_b_dyn=adapt_only_b_dyn,
+        write_bridge_mode=write_bridge_mode,
         logging_episodes=s2_cfg.get("logging_episodes", 20),
         save_episodes=s2_cfg.get("save_episodes", 100),
         output_dir=s2_cfg.get("output_dir", "checkpoints/paradigm_a/stage2"),
@@ -228,6 +233,7 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
     num_samples = int(inf_cfg.get("eval_num_samples", 18))
     haystack_tokens = int(inf_cfg.get("haystack_tokens", 1024))
     support_mode = inf_cfg.get("support_mode", "chunked_clm")
+    adapt_only_b_dyn = bool(inf_cfg.get("adapt_only_b_dyn", True))
     inner_opt = inf_cfg.get("inner_opt", "adam")
     accum_chunks = bool(inf_cfg.get("accum_chunks", True))
     surprise_weighting = bool(inf_cfg.get("surprise_weighting", True))
@@ -240,7 +246,9 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
     print("=" * 75)
     print(
         f"PARADIGM A - EVALUATION: Suite='{suite}' | Mode='{support_mode}' | "
-        f"InnerOpt='{inner_opt}' (accum={accum_chunks}, dyn_rank={cfg['model'].get('dyn_rank', cfg['model'].get('rank', 8))})"
+        f"InnerOpt='{inner_opt}' (accum={accum_chunks}, only_B={adapt_only_b_dyn}, "
+        f"dyn_rank={cfg['model'].get('dyn_rank', cfg['model'].get('rank', 8))}, "
+        f"dyn_act={cfg['model'].get('dyn_activation', 'identity')})"
     )
     print(f"Chunked CLM: chunk_size={chunk_size}, stride={chunk_stride}, max_chunks={max_chunks}")
     print("=" * 75)
@@ -269,6 +277,7 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
         inner_opt=inner_opt,
         accum_chunks=accum_chunks,
         surprise_weighting=surprise_weighting,
+        adapt_only_b_dyn=adapt_only_b_dyn,
         use_memory_eta_floor=bool(inf_cfg.get("use_memory_eta_floor", False)),
         device=device,
     )
@@ -455,7 +464,26 @@ def main():
         "--dyn-rank",
         type=int,
         default=None,
-        help="Override decoupled dynamic scratchpad rank (e.g. 32)",
+        help="Override decoupled dynamic scratchpad rank (e.g. 64)",
+    )
+    parser.add_argument(
+        "--dyn-activation",
+        type=str,
+        default=None,
+        choices=["identity", "relu2"],
+        help="Override scratchpad key activation ('identity' or 'relu2')",
+    )
+    parser.add_argument(
+        "--write-bridge",
+        type=str,
+        default=None,
+        choices=["step0_st", "last_step"],
+        help="Override Stage 2 FOMAML write bridge ('step0_st' vs 'last_step')",
+    )
+    parser.add_argument(
+        "--adapt-all-inner",
+        action="store_true",
+        help="Ablation: adapt router & A_dyn in inner loop instead of B_dyn-only fast weights",
     )
     parser.add_argument(
         "--suite",
@@ -496,6 +524,13 @@ def main():
         cfg["inference"]["inner_opt"] = args.inner_opt
     if args.dyn_rank is not None:
         cfg["model"]["dyn_rank"] = args.dyn_rank
+    if args.dyn_activation is not None:
+        cfg["model"]["dyn_activation"] = args.dyn_activation
+    if args.write_bridge is not None:
+        cfg["stage2"]["write_bridge_mode"] = args.write_bridge
+    if args.adapt_all_inner:
+        cfg["stage2"]["adapt_only_b_dyn"] = False
+        cfg["inference"]["adapt_only_b_dyn"] = False
     if args.suite is not None:
         cfg["inference"]["eval_suite"] = args.suite
     if args.num_samples is not None:

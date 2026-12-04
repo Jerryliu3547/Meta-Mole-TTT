@@ -5,7 +5,8 @@ model:
   name_or_path: "Qwen/Qwen2.5-0.5B-Instruct"
   num_experts: 3
   rank: 8
-  dyn_rank: 32
+  dyn_rank: 64
+  dyn_activation: "relu2"
   reader_rank: 16
   reader_scaling: 2.0
   alpha: 0.4
@@ -40,6 +41,8 @@ surgery:
 stage2:
   dataset_name_or_path: "mixed"
   maml_mode: "fomaml"
+  write_bridge_mode: "step0_st"
+  adapt_only_b_dyn: true
   inner_opt: "adam"
   accum_chunks: true
   surprise_weighting: true
@@ -49,7 +52,7 @@ stage2:
   chunk_stride: 192
   max_chunks: 6
   inner_chunk_batch_size: 2
-  inner_steps: 5
+  inner_steps: 6
   meta_lr_gate: 5.0e-4
   meta_lr_scratchpad: 5.0e-4
   meta_lr_eta: 2.0e-3
@@ -58,7 +61,7 @@ stage2:
   gamma_ortho: 0.05
   lambda_kl: 0.05
   meta_batch_size: 2
-  total_episodes: 500
+  total_episodes: 600
   max_length: 512
   logging_episodes: 25
   save_episodes: 100
@@ -66,6 +69,7 @@ stage2:
 
 inference:
   support_mode: "chunked_clm"
+  adapt_only_b_dyn: true
   inner_opt: "adam"
   accum_chunks: true
   surprise_weighting: true
