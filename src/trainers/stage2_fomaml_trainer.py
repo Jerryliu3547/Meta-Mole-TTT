@@ -146,7 +146,7 @@ class Stage2FOMAMLTrainer:
             {"params": eta_meta_params, "lr": meta_lr_eta, "weight_decay": 0.0},
         ]
         if reader_meta_params:
-            param_groups.append({"params": reader_meta_params, "lr": meta_lr_reader, "weight_decay": 0.01})
+            param_groups.append({"params": reader_meta_params, "lr": meta_lr_reader, "weight_decay": 0.05})
 
         self.outer_optimizer = AdamW(param_groups)
         total_opt_steps = max(1, self.total_episodes // max(1, self.meta_batch_size))
@@ -178,6 +178,25 @@ class Stage2FOMAMLTrainer:
         num_mini_batches = len(chunk_slices)
         total_inner_steps = self.inner_steps if self.accum_chunks else max(self.inner_steps, num_mini_batches)
 
+        # Phase separation: disable query-only Meta-Reader during inner-loop raw prose CLM so
+        # short-answer/<|im_end|> reader specialization never corrupts plain-text CLM perplexity!
+        prev_reader_flags = [l.reader_enabled for l in self.model.mole_layers]
+        self.model.set_reader_enabled(False)
+        try:
+            return self._execute_inner_loop_core(s_input_ids, s_mask, s_labels, chunk_slices, total_inner_steps)
+        finally:
+            for l, flag in zip(self.model.mole_layers, prev_reader_flags):
+                l.reader_enabled = flag
+
+    def _execute_inner_loop_core(
+        self,
+        s_input_ids: torch.Tensor,
+        s_mask: torch.Tensor,
+        s_labels: torch.Tensor,
+        chunk_slices: List[Any],
+        total_inner_steps: int,
+    ) -> List[Dict[str, torch.Tensor]]:
+        num_mini_batches = len(chunk_slices)
         beta1 = 0.6 if self.inner_opt == "adam" else 0.5
         beta2 = 0.98
         is_full_maml = (self.maml_mode == "full")
@@ -589,18 +608,29 @@ class Stage2FOMAMLTrainer:
             )
             outer_ce = q_out.loss
 
-            # Outer anchor-preserving KL divergence and reference unadapted query loss
+            # Collect Stage-1 static router trust-region KL from q_out BEFORE reset_adapted_params clears it
             outer_kl = torch.tensor(0.0, device=self.device)
+            kl_layers = 0
+            if self.adapt_only_b_dyn:
+                for layer in self.model.mole_layers:
+                    if layer._last_anchor_kl is not None:
+                        outer_kl = outer_kl + layer._last_anchor_kl
+                        kl_layers += 1
+                outer_kl_mean = outer_kl / max(1, kl_layers)
+
+            # Reference unadapted query loss (B_dyn = 0, Meta-Reader active) for pure memory-gain measurement
             with torch.no_grad():
                 self.model.reset_adapted_params()
                 q_ref_out = self.model(input_ids=q_input_ids, attention_mask=q_mask, labels=q_labels)
                 ref_ce = q_ref_out.loss.detach() if q_ref_out.loss is not None else outer_ce.detach()
 
-            num_static = self.model.mole_layers[0].num_experts if self.model.mole_layers else None
-            for g_k, g_ref in zip(q_out.router_gates_list, q_ref_out.router_gates_list):
-                outer_kl = outer_kl + compute_kl_trust_region_loss(
-                    g_k, g_ref, num_static_experts=num_static
-                )
+            if not self.adapt_only_b_dyn:
+                num_static = self.model.mole_layers[0].num_experts if self.model.mole_layers else None
+                for g_k, g_ref in zip(q_out.router_gates_list, q_ref_out.router_gates_list):
+                    outer_kl = outer_kl + compute_kl_trust_region_loss(
+                        g_k, g_ref, num_static_experts=num_static
+                    )
+                outer_kl_mean = outer_kl / max(1, len(q_out.router_gates_list))
 
             # Outer dynamic-static subspace orthogonality (active when A_dyn is frozen in inner loop)
             outer_ortho = torch.tensor(0.0, device=self.device)
@@ -618,7 +648,7 @@ class Stage2FOMAMLTrainer:
             outer_loss = (
                 outer_ce
                 + 0.25 * margin_loss
-                + self.lambda_kl * (outer_kl / max(1, len(q_out.router_gates_list)))
+                + self.lambda_kl * outer_kl_mean
                 + self.gamma_ortho * outer_ortho
             )
 
@@ -631,7 +661,7 @@ class Stage2FOMAMLTrainer:
         return {
             "outer_ce": outer_ce.item(),
             "ref_ce": ref_ce.item(),
-            "outer_kl": outer_kl.item(),
+            "outer_kl": outer_kl_mean.item(),
             "outer_ortho": outer_ortho.item(),
             "outer_loss": outer_loss.item(),
             "inner_ce_start": self._last_inner_stats.get("inner_ce_start", 0.0),

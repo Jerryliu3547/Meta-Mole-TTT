@@ -632,6 +632,13 @@ def test_v4_passage_dedup_step0_bridge_relu2_and_b_dyn_only():
             assert torch.equal(rw_s, l.router_weight)
             assert torch.equal(rb_s, l.router_bias)
             assert torch.equal(ad_s, l.A_dyn)
+        # Measure pure inner write-bridge Jacobian wrt scratchpad write gate row [-1]
+        u_probe = torch.ones_like(phi_train[0]["B_dyn"])
+        write_gate_jac = torch.autograd.grad(
+            (phi_train[0]["B_dyn"] * u_probe).sum(),
+            ttt_layer.router_weight,
+            retain_graph=False,
+        )[0][-1].detach().clone()
         mole.reset_adapted_params()
 
         # Run full episode train step and inspect outer gradients
@@ -650,19 +657,73 @@ def test_v4_passage_dedup_step0_bridge_relu2_and_b_dyn_only():
                 assert l.A_dyn.grad is not None and torch.isfinite(l.A_dyn.grad).all()
                 assert l.A_dyn.grad.norm().item() < 1e4, "No 1/eps Jacobian explosion allowed!"
 
-        return ttt_layer.router_weight.grad[-1].detach().clone(), ttt_layer.A_dyn.grad.detach().clone()
+        return (
+            ttt_layer.router_weight.grad[-1].detach().clone(),
+            ttt_layer.A_dyn.grad.detach().clone(),
+            write_gate_jac.norm().item(),
+        )
 
-    rw_s0_a, ad_s0_a = _run_bridge_experiment(" ".join(f"ent_x_{i}" for i in range(12)), "step0_st")
-    rw_s0_b, ad_s0_b = _run_bridge_experiment(" ".join(f"ent_y_{i}" for i in range(12)), "step0_st")
-    rw_ls_a, _ = _run_bridge_experiment(" ".join(f"ent_x_{i}" for i in range(12)), "last_step")
-    rw_ls_b, _ = _run_bridge_experiment(" ".join(f"ent_y_{i}" for i in range(12)), "last_step")
+    rw_s0_a, ad_s0_a, jac_s0 = _run_bridge_experiment(" ".join(f"ent_x_{i}" for i in range(12)), "step0_st")
+    rw_s0_b, ad_s0_b, _ = _run_bridge_experiment(" ".join(f"ent_y_{i}" for i in range(12)), "step0_st")
+    _, _, jac_last = _run_bridge_experiment(" ".join(f"ent_x_{i}" for i in range(12)), "last_step")
 
     diff_step0 = (rw_s0_a - rw_s0_b).norm().item()
-    diff_last = (rw_ls_a - rw_ls_b).norm().item()
     assert diff_step0 > 0.0 and (ad_s0_a - ad_s0_b).norm().item() > 0.0
-    assert diff_step0 > diff_last, (
-        f"Expected Step-0 bridge write-gate sensitivity ({diff_step0:.6e}) > last_step ({diff_last:.6e})"
+    assert jac_s0 > 2.5 * jac_last, (
+        f"Expected Step-0 inner write-gate Jacobian ({jac_s0:.6e}) > 2.5x last_step ({jac_last:.6e})"
     )
+
+    # 5. Verify v4.1 InCLM immunity to large Meta-Reader weights & zero scratchpad-gate penalty in anchor KL
+    torch.manual_seed(77)
+    base_chk = _TinyCausalLM(vocab_size=256, d_model=32, num_layers=2)
+    mole_chk = MetaMoLEModel(
+        base_model=base_chk,
+        target_modules=["q_proj", "v_proj", "o_proj"],
+        num_experts=3,
+        rank=4,
+        dyn_rank=32,
+        dyn_activation="relu2",
+        reader_rank=8,
+        reader_scaling=1.0,
+        alpha=0.4,
+        ttt_layer_indices="upper_half",
+    )
+    mole_chk.expand_for_stage2_surgery(freeze_static_experts=True, scratchpad_bias_init=0.8, enable_meta_reader=True)
+    ds_chk = ParadigmADataset(
+        samples=[{"premise": " ".join(f"tok_{i}" for i in range(30)), "question": "Q?", "answer": "tok_2", "task_name": "chk"}],
+        tokenizer=tok,
+        max_length=64,
+        support_mode="chunked_clm",
+        chunk_size=12,
+        chunk_stride=12,
+        max_chunks=3,
+    )
+    tr_chk = Stage2FOMAMLTrainer(model=mole_chk, episodes=[ds_chk[0]], inner_steps=3, meta_batch_size=1, total_episodes=1)
+    _ = tr_chk._execute_inner_loop(ds_chk[0].support_batch)
+    clm_before_reader = tr_chk._last_inner_stats["inner_ce_start"]
+    mole_chk.reset_adapted_params()
+    with torch.no_grad():
+        for l in mole_chk.mole_layers:
+            l.B_reader.normal_(0.0, 5.0)  # Huge Meta-Reader perturbation!
+    _ = tr_chk._execute_inner_loop(ds_chk[0].support_batch)
+    clm_after_reader = tr_chk._last_inner_stats["inner_ce_start"]
+    assert abs(clm_before_reader - clm_after_reader) < 1e-6, (
+        f"InCLM_start must be 100% immune to Meta-Reader weights ({clm_before_reader} vs {clm_after_reader})!"
+    )
+    # Verify Stage-1 conditional static router KL has exact zero gradient wrt scratchpad gate row [-1]
+    mole_chk.reset_adapted_params()
+    mole_chk.train()
+    ttt_l = [l for l in mole_chk.mole_layers if l.is_ttt_layer][0]
+    with torch.no_grad():
+        ttt_l.router_bias[0] += 1.5  # Perturb static gate distribution away from Stage 1 anchor
+    ttt_l.router_weight.grad = None
+    ttt_l.router_bias.grad = None
+    _ = ttt_l(torch.randn(2, 4, 32))
+    assert ttt_l._last_anchor_kl is not None and ttt_l._last_anchor_kl.item() > 0.0
+    ttt_l._last_anchor_kl.backward()
+    assert ttt_l.router_bias.grad[:3].norm().item() > 0.0, "Static router rows must receive Stage-1 anchor KL grad"
+    assert abs(ttt_l.router_bias.grad[-1].item()) < 1e-7, "Scratchpad gate row [-1] must have ZERO KL penalty!"
+    assert ttt_l.router_weight.grad[-1].norm().item() < 1e-7, "Scratchpad gate weights [-1] must have ZERO KL penalty!"
 
 
 if __name__ == "__main__":

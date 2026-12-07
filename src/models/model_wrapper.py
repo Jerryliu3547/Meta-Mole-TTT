@@ -177,8 +177,12 @@ class MetaMoLEModel(nn.Module):
         """Returns adaptable parameter dicts for all TTT layers."""
         return [layer.get_adaptable_params() for layer in self.mole_layers if layer.is_ttt_layer]
 
-    def set_adapted_params(self, adapted_params_list: List[Optional[Dict[str, torch.Tensor]]]):
+    def set_adapted_params(self, adapted_params_list: Optional[List[Optional[Dict[str, torch.Tensor]]]]):
         """Sets adapted parameters for all TTT layers during inner loop."""
+        if adapted_params_list is None:
+            for layer in self.mole_layers:
+                layer.set_adapted_params(None)
+            return
         ttt_idx = 0
         for layer in self.mole_layers:
             if layer.is_ttt_layer:

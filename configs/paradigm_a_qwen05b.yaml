@@ -8,7 +8,7 @@ model:
   dyn_rank: 64
   dyn_activation: "relu2"
   reader_rank: 16
-  reader_scaling: 2.0
+  reader_scaling: 1.0
   alpha: 0.4
   router_temp: 1.0
   target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj"]
@@ -53,10 +53,10 @@ stage2:
   max_chunks: 6
   inner_chunk_batch_size: 2
   inner_steps: 6
-  meta_lr_gate: 5.0e-4
-  meta_lr_scratchpad: 5.0e-4
-  meta_lr_eta: 2.0e-3
-  meta_lr_reader: 5.0e-4
+  meta_lr_gate: 1.5e-4
+  meta_lr_scratchpad: 2.0e-4
+  meta_lr_eta: 1.0e-3
+  meta_lr_reader: 1.5e-4
   gamma_kl: 0.05
   gamma_ortho: 0.05
   lambda_kl: 0.05

@@ -75,6 +75,7 @@ class MetaMoLELinear(nn.Module):
         self.use_meta_reader: bool = False
         self.reader_enabled: bool = True
         self._detach_reader_in_inner: bool = False
+        self._last_anchor_kl: Optional[torch.Tensor] = None
 
         # Freeze base projection layer
         self.base_layer = base_layer
@@ -89,9 +90,15 @@ class MetaMoLELinear(nn.Module):
         self.B_static = nn.Parameter(torch.empty(num_experts, self.out_features, rank, device=device, dtype=dtype))
         self.expert_norm = ParameterFreeRMSNorm()
 
-        # Stage 1 Router: [N, d_in] and bias [N]
+        # Stage 1 Router: [N, d_in] and bias [N], plus frozen Stage-1 anchor copies for Stage 2 trust-region KL
         self.router_weight = nn.Parameter(torch.empty(num_experts, self.in_features, device=device, dtype=dtype))
         self.router_bias = nn.Parameter(torch.zeros(num_experts, device=device, dtype=dtype))
+        self.router_weight_anchor = nn.Parameter(
+            torch.empty(num_experts, self.in_features, device=device, dtype=dtype), requires_grad=False
+        )
+        self.router_bias_anchor = nn.Parameter(
+            torch.zeros(num_experts, device=device, dtype=dtype), requires_grad=False
+        )
 
         # Stage 2 Dynamic Scratchpad & Meta-SGD Learning Rates (activated during surgery)
         self.A_dyn = nn.Parameter(torch.empty(self.dyn_rank, self.in_features, device=device, dtype=dtype), requires_grad=False)
@@ -128,6 +135,8 @@ class MetaMoLELinear(nn.Module):
             nn.init.kaiming_uniform_(rw_init, a=math.sqrt(5))
             self.router_weight.copy_(rw_init.to(device=device, dtype=dtype))
             self.router_bias.zero_()
+            self.router_weight_anchor.copy_(self.router_weight.data)
+            self.router_bias_anchor.copy_(self.router_bias.data)
 
             # Initialize A_dyn and A_reader orthogonally
             flat_A_dyn = torch.empty(self.dyn_rank, self.in_features, dtype=torch.float32)
@@ -160,6 +169,12 @@ class MetaMoLELinear(nn.Module):
         if freeze_static_experts:
             self.A_static.requires_grad = False
             self.B_static.requires_grad = False
+
+        # Snapshot Stage 1 router anchor before expanding N -> N+1
+        self.router_weight_anchor.copy_(self.router_weight.data[: self.num_experts])
+        self.router_bias_anchor.copy_(self.router_bias.data[: self.num_experts])
+        self.router_weight_anchor.requires_grad = False
+        self.router_bias_anchor.requires_grad = False
 
         # Expand router from N to N+1
         new_w = torch.zeros(self.num_experts + 1, self.in_features, device=device, dtype=dtype)
@@ -236,8 +251,9 @@ class MetaMoLELinear(nn.Module):
         self._adapted_params = params
 
     def reset_adapted_params(self):
-        """Clears adapted parameters and resets B_dyn to zero for next episode."""
+        """Clears adapted parameters, transient KL cache, and resets B_dyn to zero for next episode."""
         self._adapted_params = None
+        self._last_anchor_kl = None
         if self.stage == 2 and self.is_ttt_layer:
             with torch.no_grad():
                 self.B_dyn.zero_()
@@ -292,18 +308,27 @@ class MetaMoLELinear(nn.Module):
         gates_static = gates[..., : self.num_experts]
         gate_dyn = gates[..., self.num_experts :]  # [..., 1]
 
+        # Conditional static-router KL against frozen Stage 1 router (exact zero gradient wrt g_dyn / B_dyn!)
+        if self.training:
+            w_anc = self.router_weight_anchor.to(x.dtype) if self.router_weight_anchor.dtype != x.dtype else self.router_weight_anchor
+            b_anc = self.router_bias_anchor.to(x.dtype) if self.router_bias_anchor.dtype != x.dtype else self.router_bias_anchor
+            with torch.no_grad():
+                anc_logits = F.linear(x.detach(), w_anc, b_anc) / self.router_temp
+                p_anc = F.softmax(anc_logits, dim=-1).clamp(min=1e-8)
+            p_curr = (gates_static / (gates_static.sum(dim=-1, keepdim=True) + 1e-8)).clamp(min=1e-8)
+            self._last_anchor_kl = (p_anc * (torch.log(p_anc) - torch.log(p_curr))).sum(dim=-1).mean()
+
         routed_static = torch.einsum("...nd,...n->...d", static_out, gates_static)
         total_out = base_out + self.scaling * routed_static
 
-        # Stage 2 Outer Meta-Reader (Expert #N unnormalized LoRA delta, fixed at test time)
+        # Stage 2 Outer Meta-Reader (query-only LoRA delta with unit-row A_reader to prevent 24-layer norm runaway)
         if self.use_meta_reader and self.reader_enabled:
             A_r = self.A_reader.detach() if self._detach_reader_in_inner else self.A_reader
             B_r = self.B_reader.detach() if self._detach_reader_in_inner else self.B_reader
-            if A_r.dtype != x.dtype:
-                A_r = A_r.to(x.dtype)
-                B_r = B_r.to(x.dtype)
+            A_r_unit = F.normalize(A_r.float(), p=2, dim=-1, eps=1e-6).to(x.dtype)
+            B_r = B_r.to(x.dtype) if B_r.dtype != x.dtype else B_r
             gate_reader = gates_static[..., -1:]  # Expert #N's gate probability [..., 1]
-            reader_out = F.linear(F.linear(x, A_r), B_r)
+            reader_out = F.linear(F.linear(x, A_r_unit), B_r)
             total_out = total_out + self.reader_scaling * (gate_reader * reader_out)
 
         if not self.is_ttt_layer:

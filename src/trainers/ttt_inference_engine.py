@@ -144,6 +144,21 @@ class TTTInferenceEngine:
         if self.inner_steps <= 0:
             return []
 
+        prev_reader_flags = [l.reader_enabled for l in self.model.mole_layers]
+        self.model.set_reader_enabled(False)
+        try:
+            return self._adapt_parameters_core(support_tensors, input_ids, attention_mask, labels)
+        finally:
+            for l, flag in zip(self.model.mole_layers, prev_reader_flags):
+                l.reader_enabled = flag
+
+    def _adapt_parameters_core(
+        self,
+        support_tensors: Dict[str, torch.Tensor],
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        labels: torch.Tensor,
+    ) -> List[Dict[str, torch.Tensor]]:
         num_chunks = input_ids.shape[0]
         chunk_bs = min(self.inner_chunk_batch_size, num_chunks)
         chunk_slices = [
@@ -493,11 +508,15 @@ class TTTInferenceEngine:
                     query_prompt=query_prompt,
                     context_premise=context_premise,
                 )
+                prev_reader_flags = [l.reader_enabled for l in self.model.mole_layers]
+                self.model.set_reader_enabled(False)
                 self.model.set_detach_reader(True)
                 try:
                     adapted_phi = self._adapt_parameters(support_tensors)
                 finally:
                     self.model.set_detach_reader(False)
+                    for l, flag in zip(self.model.mole_layers, prev_reader_flags):
+                        l.reader_enabled = flag
 
                 # 2. Apply adapted parameters
                 if adapted_phi:
