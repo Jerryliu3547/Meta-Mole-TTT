@@ -22,12 +22,6 @@ class ParameterFreeRMSNorm(nn.Module):
         super().__init__()
         self.eps = eps
 
-    def _apply_dyn_activation(self, z: torch.Tensor) -> torch.Tensor:
-        """Applies optional C^1 sparse squared-ReLU key activation with tiny SiLU dead-slot recovery."""
-        if self.dyn_activation == "relu2":
-            return F.relu(z).pow(2) + 0.01 * F.silu(z)
-        return z
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         variance = x.pow(2).mean(-1, keepdim=True)
         return x * torch.rsqrt(variance + self.eps)
@@ -184,7 +178,8 @@ class MetaMoLELinear(nn.Module):
         # Silence dead N+1 scratchpad gate on non-TTT lower layers so 0% mass is wasted on B_dyn=0
         new_b[self.num_experts] = scratchpad_bias_init if self.is_ttt_layer else -20.0
 
-        router_grad = bool(self.is_ttt_layer or enable_meta_reader)
+        # Only TTT layers adapt/learn router gates in Stage 2; non-TTT layers stay locked to Stage 1 anchors
+        router_grad = bool(self.is_ttt_layer)
         self.router_weight = nn.Parameter(new_w, requires_grad=router_grad)
         self.router_bias = nn.Parameter(new_b, requires_grad=router_grad)
 
@@ -308,8 +303,8 @@ class MetaMoLELinear(nn.Module):
         gates_static = gates[..., : self.num_experts]
         gate_dyn = gates[..., self.num_experts :]  # [..., 1]
 
-        # Conditional static-router KL against frozen Stage 1 router (exact zero gradient wrt g_dyn / B_dyn!)
-        if self.training:
+        # Conditional static-router KL against frozen Stage 1 router (skipped during inner CLM & on frozen non-TTT routers)
+        if self.training and self.reader_enabled and self.router_weight.requires_grad:
             w_anc = self.router_weight_anchor.to(x.dtype) if self.router_weight_anchor.dtype != x.dtype else self.router_weight_anchor
             b_anc = self.router_bias_anchor.to(x.dtype) if self.router_bias_anchor.dtype != x.dtype else self.router_bias_anchor
             with torch.no_grad():
@@ -321,15 +316,14 @@ class MetaMoLELinear(nn.Module):
         routed_static = torch.einsum("...nd,...n->...d", static_out, gates_static)
         total_out = base_out + self.scaling * routed_static
 
-        # Stage 2 Outer Meta-Reader (query-only LoRA delta with unit-row A_reader to prevent 24-layer norm runaway)
+        # Stage 2 Outer Meta-Reader (decoupled from static softmax gates; active only at query/generation time)
         if self.use_meta_reader and self.reader_enabled:
             A_r = self.A_reader.detach() if self._detach_reader_in_inner else self.A_reader
             B_r = self.B_reader.detach() if self._detach_reader_in_inner else self.B_reader
             A_r_unit = F.normalize(A_r.float(), p=2, dim=-1, eps=1e-6).to(x.dtype)
             B_r = B_r.to(x.dtype) if B_r.dtype != x.dtype else B_r
-            gate_reader = gates_static[..., -1:]  # Expert #N's gate probability [..., 1]
             reader_out = F.linear(F.linear(x, A_r_unit), B_r)
-            total_out = total_out + self.reader_scaling * (gate_reader * reader_out)
+            total_out = total_out + self.reader_scaling * reader_out
 
         if not self.is_ttt_layer:
             return total_out, logits, gates
@@ -349,7 +343,14 @@ class MetaMoLELinear(nn.Module):
         curr_A_dyn = curr_A_dyn.to(x.dtype) if curr_A_dyn.dtype != x.dtype else curr_A_dyn
         curr_B_dyn = curr_B_dyn.to(x.dtype) if curr_B_dyn.dtype != x.dtype else curr_B_dyn
 
-        dyn_hidden = self.expert_norm(self._apply_dyn_activation(F.linear(x, curr_A_dyn)))  # [..., r_dyn]
+        if self.dyn_activation == "relu2":
+            # Input RMSNorm equalizes pre-activation variance across v/o/up/down; +0.25 floor prevents
+            # dead negative-orthant noise (-0.002) and single-slot spikes from blowing up to norm sqrt(r_dyn)
+            x_key = self.expert_norm(x)
+            dyn_act = self._apply_dyn_activation(F.linear(x_key, curr_A_dyn))
+            dyn_hidden = dyn_act * torch.rsqrt(dyn_act.pow(2).mean(-1, keepdim=True) + 0.25)
+        else:
+            dyn_hidden = self.expert_norm(F.linear(x, curr_A_dyn))  # [..., r_dyn]
         dyn_out = F.linear(dyn_hidden, curr_B_dyn)  # [..., d_out]
         routed_dyn = gate_dyn * dyn_out
 

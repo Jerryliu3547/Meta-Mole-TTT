@@ -47,6 +47,8 @@ class TTTInferenceEngine:
         accum_chunks: bool = True,
         surprise_weighting: bool = True,
         adapt_only_b_dyn: bool = True,
+        inner_weight_decay: float = 0.02,
+        target_inner_ce: float = 0.40,
         use_memory_eta_floor: bool = False,
         device: Optional[torch.device] = None,
     ):
@@ -65,6 +67,8 @@ class TTTInferenceEngine:
         self.accum_chunks = bool(accum_chunks)
         self.surprise_weighting = bool(surprise_weighting)
         self.adapt_only_b_dyn = bool(adapt_only_b_dyn)
+        self.inner_weight_decay = float(inner_weight_decay)
+        self.target_inner_ce = float(target_inner_ce)
         self.use_memory_eta_floor = use_memory_eta_floor
         self.ad_hoc_eta: Optional[float] = None
         self.last_adaptation_stats: Dict[str, float] = {}
@@ -212,6 +216,7 @@ class TTTInferenceEngine:
                 denom_mb = float(len(mb_indices))
                 accum_grads: List[Optional[torch.Tensor]] = [None] * len(b_phi)
                 step_ce_sum = 0.0
+                max_mb_ce = 0.0
 
                 for mb_idx in mb_indices:
                     c_start, c_end = chunk_slices[mb_idx]
@@ -226,7 +231,10 @@ class TTTInferenceEngine:
                         output = self.model(input_ids=mb_input_ids, attention_mask=mb_mask, labels=mb_labels)
                         loss_ce = output.loss
 
-                    step_ce_sum += float(loss_ce.detach().item())
+                    mb_ce_val = float(loss_ce.detach().item())
+                    step_ce_sum += mb_ce_val
+                    if mb_ce_val > max_mb_ce:
+                        max_mb_ce = mb_ce_val
 
                     for l_idx, layer in enumerate(self.model.mole_layers):
                         if layer.is_ttt_layer and l_idx < len(output.router_gates_list):
@@ -246,7 +254,11 @@ class TTTInferenceEngine:
                     inner_ce_start = mean_step_ce
                 inner_ce_end = mean_step_ce
 
-                step_scale = 0.25 if mean_step_ce < 0.08 else 1.0
+                if step_t > 0 and self.target_inner_ce > 0.0:
+                    step_scale = min(1.0, max(0.10, max_mb_ce / self.target_inner_ce))
+                else:
+                    step_scale = 1.0
+                b_decay = 1.0 - self.inner_weight_decay
 
                 for t_i in range(len(ttt_layers)):
                     p_curr = b_phi[t_i]
@@ -261,16 +273,20 @@ class TTTInferenceEngine:
                     if self.inner_opt == "adam":
                         m_next = beta1 * m_prev + (1.0 - beta1) * g
                         v_next = beta2 * v_prev + (1.0 - beta2) * (g ** 2)
-                        m_hat = m_next / (1.0 - (beta1 ** (step_t + 1)))
-                        v_hat = v_next / (1.0 - (beta2 ** (step_t + 1)))
-                        rms_g = torch.sqrt(torch.mean(g ** 2))
-                        denom = torch.maximum(torch.sqrt(v_hat), 0.25 * rms_g) + 1e-6
-                        raw_adam = m_hat / denom
-                        adam_norm = torch.norm(raw_adam, p="fro") + 1e-6
-                        step_dir = raw_adam / adam_norm
+                        if step_t == 0:
+                            g_norm = torch.norm(g, p="fro") + 1e-6
+                            step_dir = g / g_norm
+                        else:
+                            m_hat = m_next / (1.0 - (beta1 ** (step_t + 1)))
+                            v_hat = v_next / (1.0 - (beta2 ** (step_t + 1)))
+                            rms_g = torch.sqrt(torch.mean(g ** 2))
+                            denom = torch.maximum(torch.sqrt(v_hat), 0.25 * rms_g) + 1e-6
+                            raw_adam = m_hat / denom
+                            adam_norm = torch.norm(raw_adam, p="fro") + 1e-6
+                            step_dir = raw_adam / adam_norm
                         m_b[t_i] = m_next
                         v_b[t_i] = v_next
-                        b_phi[t_i] = (p_curr.detach() - eta * step_dir).detach().requires_grad_(True)
+                        b_phi[t_i] = (b_decay * p_curr.detach() - eta * step_dir).detach().requires_grad_(True)
                     else:
                         g_norm = torch.norm(g, p="fro") + 1e-6
                         g_unit = g / g_norm
@@ -278,7 +294,7 @@ class TTTInferenceEngine:
                         v_next_norm = torch.norm(v_next, p="fro") + 1e-6
                         v_clipped = torch.clamp(v_next / v_next_norm, -self.grad_clip, self.grad_clip)
                         m_b[t_i] = v_next
-                        b_phi[t_i] = (p_curr.detach() - eta * v_clipped).detach().requires_grad_(True)
+                        b_phi[t_i] = (b_decay * p_curr.detach() - eta * v_clipped).detach().requires_grad_(True)
 
             self.last_adaptation_stats = {
                 "inner_ce_start": inner_ce_start if inner_ce_start is not None else 0.0,

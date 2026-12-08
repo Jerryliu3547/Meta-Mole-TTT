@@ -8,10 +8,11 @@ model:
   dyn_rank: 64
   dyn_activation: "relu2"
   reader_rank: 16
-  reader_scaling: 1.0
+  reader_scaling: 0.5
   alpha: 0.4
-  router_temp: 1.0
+  router_temp: 0.7
   target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj"]
+  ttt_target_modules: ["v_proj", "o_proj", "up_proj", "down_proj"]
   ttt_layer_indices: "upper_half"
 
 stage1:
@@ -35,7 +36,7 @@ stage1:
 surgery:
   freeze_static_experts: true
   enable_meta_reader: true
-  scratchpad_bias_init: 0.8
+  scratchpad_bias_init: 0.56
   output_dir: "checkpoints/paradigm_a/stage2_init"
 
 stage2:
@@ -53,10 +54,12 @@ stage2:
   max_chunks: 6
   inner_chunk_batch_size: 2
   inner_steps: 6
+  inner_weight_decay: 0.02
+  target_inner_ce: 0.40
   meta_lr_gate: 1.5e-4
   meta_lr_scratchpad: 2.0e-4
   meta_lr_eta: 1.0e-3
-  meta_lr_reader: 1.5e-4
+  meta_lr_reader: 2.0e-4
   gamma_kl: 0.05
   gamma_ortho: 0.05
   lambda_kl: 0.05
@@ -77,7 +80,9 @@ inference:
   chunk_stride: 192
   max_chunks: 32
   inner_chunk_batch_size: 2
-  inner_steps: 12
+  inner_steps: 6
+  inner_weight_decay: 0.02
+  target_inner_ce: 0.40
   use_memory_eta_floor: false
   eval_suite: "hotpotqa"
   eval_num_samples: 18

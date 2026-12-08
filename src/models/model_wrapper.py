@@ -41,6 +41,7 @@ class MetaMoLEModel(nn.Module):
         self,
         base_model: PreTrainedModel,
         target_modules: Optional[List[str]] = None,
+        ttt_target_modules: Optional[List[str]] = None,
         num_experts: int = 8,
         rank: int = 8,
         alpha: float = 16.0,
@@ -67,7 +68,13 @@ class MetaMoLEModel(nn.Module):
         if target_modules is None:
             self.target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj"]
         else:
-            self.target_modules = target_modules
+            self.target_modules = list(target_modules)
+
+        # Subset of target_modules that adapt B_dyn during inner-loop TTT (defaults to all target_modules)
+        if ttt_target_modules is None:
+            self.ttt_target_modules = list(self.target_modules)
+        else:
+            self.ttt_target_modules = list(ttt_target_modules)
 
         # Freeze all base model parameters
         for p in self.base_model.parameters():
@@ -125,6 +132,9 @@ class MetaMoLEModel(nn.Module):
         """Helper to replace target nn.Linear inside module."""
         for child_name, child in module.named_children():
             if isinstance(child, nn.Linear) and any(child_name == tm or child_name.endswith(f".{tm}") for tm in self.target_modules):
+                is_ttt_module = is_ttt and any(
+                    child_name == tm or child_name.endswith(f".{tm}") for tm in self.ttt_target_modules
+                )
                 # Replace with MetaMoLELinear
                 mole_linear = MetaMoLELinear(
                     base_layer=child,
@@ -132,7 +142,7 @@ class MetaMoLEModel(nn.Module):
                     rank=self.rank,
                     alpha=self.alpha,
                     router_temp=self.router_temp,
-                    is_ttt_layer=is_ttt,
+                    is_ttt_layer=is_ttt_module,
                     dyn_rank=self.dyn_rank,
                     dyn_activation=self.dyn_activation,
                     reader_rank=self.reader_rank,
@@ -338,6 +348,8 @@ class MetaMoLEModel(nn.Module):
             "reader_scaling": self.reader_scaling,
             "alpha": self.alpha,
             "router_temp": self.router_temp,
+            "target_modules": self.target_modules,
+            "ttt_target_modules": self.ttt_target_modules,
             "ttt_layer_indices_spec": self.ttt_layer_indices_spec,
             "stage": self.mole_layers[0].stage if self.mole_layers else 1,
             "use_meta_reader": self.mole_layers[0].use_meta_reader if self.mole_layers else False,

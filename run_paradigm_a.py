@@ -61,6 +61,7 @@ def build_model_and_tokenizer(cfg: Dict[str, Any], device: torch.device):
     mole_model = MetaMoLEModel(
         base_model=base_model,
         target_modules=model_cfg.get("target_modules"),
+        ttt_target_modules=model_cfg.get("ttt_target_modules"),
         num_experts=model_cfg.get("num_experts", 3),
         rank=model_cfg.get("rank", 8),
         dyn_rank=model_cfg.get("dyn_rank"),
@@ -218,6 +219,8 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
         surprise_weighting=surprise_weighting,
         adapt_only_b_dyn=adapt_only_b_dyn,
         write_bridge_mode=write_bridge_mode,
+        inner_weight_decay=float(s2_cfg.get("inner_weight_decay", 0.02)),
+        target_inner_ce=float(s2_cfg.get("target_inner_ce", 0.40)),
         logging_episodes=s2_cfg.get("logging_episodes", 20),
         save_episodes=s2_cfg.get("save_episodes", 100),
         output_dir=s2_cfg.get("output_dir", "checkpoints/paradigm_a/stage2"),
@@ -278,6 +281,8 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
         accum_chunks=accum_chunks,
         surprise_weighting=surprise_weighting,
         adapt_only_b_dyn=adapt_only_b_dyn,
+        inner_weight_decay=float(inf_cfg.get("inner_weight_decay", 0.02)),
+        target_inner_ce=float(inf_cfg.get("target_inner_ce", 0.40)),
         use_memory_eta_floor=bool(inf_cfg.get("use_memory_eta_floor", False)),
         device=device,
     )
@@ -293,7 +298,8 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
         "base_zero": {"em": 0.0, "f1": 0.0, "sub": 0.0},
         "base_full": {"em": 0.0, "f1": 0.0, "sub": 0.0},
         "mole_mem": {"em": 0.0, "f1": 0.0, "sub": 0.0},
-        "perk_ablation": {"em": 0.0, "f1": 0.0, "sub": 0.0},
+        "no_reader_ablation": {"em": 0.0, "f1": 0.0, "sub": 0.0},
+        "vanilla_single_lora": {"em": 0.0, "f1": 0.0, "sub": 0.0},
     }
     depth_stats: Dict[str, Dict[str, float]] = {
         d: {"n": 0.0, "sub": 0.0, "f1": 0.0} for d in ("start", "middle", "end")
@@ -372,27 +378,72 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
         print(f"  [2. Base (Full Context Prompt)]  F1={m_bf['f1']:.2f} Sub={int(m_bf['substring'])} | {base_full_out[:65]}")
         print(f"  [3. Meta-MoLE-TTT (Scratchpad)]  F1={m_mm['f1']:.2f} Sub={int(m_mm['substring'])} ({clm_str}) | {mole_mem_out[:55]}")
 
-        # 4. Optional Single-LoRA CLM TTT (PERK-style ablation: disable static experts & Meta-Reader, fixed eta)
+        # 4 & 5. Optional ablations (--compare-perk):
+        #   Row 4: Meta-MoLE (No Reader, eta=0.1) — keeps meta-trained A_dyn, ReLU2 keys & g_dyn; disables Reader & static anchors
+        #   Row 5: Vanilla Single-LoRA TTT — non-meta-trained orthogonal A_dyn, linear identity key, fixed g_dyn=1.0, Reader OFF
         if compare_perk:
             mole_model.set_reader_enabled(False)
             for l in mole_model.mole_layers:
                 l.scaling = 0.0
             engine.ad_hoc_eta = 0.1
-            perk_out = engine.adapt_and_generate(
+            no_reader_out = engine.adapt_and_generate(
                 query_prompt=item.query_input,
                 few_shot_demos=None,
                 context_premise=item.context_premise,
                 max_new_tokens=max_new_tokens,
             ).strip().replace("\n", " ")
-            engine.ad_hoc_eta = None
+
+            saved_ttt_state = []
             for l_i, l in enumerate(mole_model.mole_layers):
-                l.scaling, l.dyn_scaling = orig_scalings[l_i]
-            mole_model.set_reader_enabled(True)
-            m_pk = compute_qa_metrics(perk_out, item.ground_truth)
-            stats["perk_ablation"]["em"] += m_pk["em"]
-            stats["perk_ablation"]["f1"] += m_pk["f1"]
-            stats["perk_ablation"]["sub"] += m_pk["substring"]
-            print(f"  [4. Single-LoRA TTT (PERK-style)] F1={m_pk['f1']:.2f} Sub={int(m_pk['substring'])} | {perk_out[:65]}")
+                if l.is_ttt_layer:
+                    saved_ttt_state.append((
+                        l_i,
+                        l.A_dyn.data.clone(),
+                        l.dyn_activation,
+                        l.router_weight.data.clone(),
+                        l.router_bias.data.clone(),
+                    ))
+            try:
+                with torch.no_grad():
+                    for l_i, _, _, _, _ in saved_ttt_state:
+                        l = mole_model.mole_layers[l_i]
+                        with torch.random.fork_rng():
+                            torch.manual_seed(1000 + l_i)
+                            flat_a = torch.empty(l.dyn_rank, l.in_features, dtype=torch.float32)
+                            torch.nn.init.orthogonal_(flat_a)
+                        l.A_dyn.data.copy_(flat_a.to(device=l.A_dyn.device, dtype=l.A_dyn.dtype))
+                        l.dyn_activation = "identity"
+                        l.router_weight.data.zero_()
+                        l.router_bias.data.fill_(-20.0)
+                        l.router_bias.data[-1] = 20.0  # Fixed g_dyn = 1.0 (no MoLE routing)
+
+                vanilla_lora_out = engine.adapt_and_generate(
+                    query_prompt=item.query_input,
+                    few_shot_demos=None,
+                    context_premise=item.context_premise,
+                    max_new_tokens=max_new_tokens,
+                ).strip().replace("\n", " ")
+            finally:
+                with torch.no_grad():
+                    for l_i, a_orig, act_orig, rw_orig, rb_orig in saved_ttt_state:
+                        l = mole_model.mole_layers[l_i]
+                        l.A_dyn.data.copy_(a_orig)
+                        l.dyn_activation = act_orig
+                        l.router_weight.data.copy_(rw_orig)
+                        l.router_bias.data.copy_(rb_orig)
+                engine.ad_hoc_eta = None
+                for l_i, l in enumerate(mole_model.mole_layers):
+                    l.scaling, l.dyn_scaling = orig_scalings[l_i]
+                mole_model.set_reader_enabled(True)
+
+            m_nr = compute_qa_metrics(no_reader_out, item.ground_truth)
+            m_vl = compute_qa_metrics(vanilla_lora_out, item.ground_truth)
+            for k_stat, m_stat in [("no_reader_ablation", m_nr), ("vanilla_single_lora", m_vl)]:
+                stats[k_stat]["em"] += m_stat["em"]
+                stats[k_stat]["f1"] += m_stat["f1"]
+                stats[k_stat]["sub"] += m_stat["substring"]
+            print(f"  [4. Meta-MoLE (No Reader, 0.1)]  F1={m_nr['f1']:.2f} Sub={int(m_nr['substring'])} | {no_reader_out[:65]}")
+            print(f"  [5. Vanilla Single-LoRA TTT]     F1={m_vl['f1']:.2f} Sub={int(m_vl['substring'])} | {vanilla_lora_out[:65]}")
 
     n = max(1, len(items))
     print("\n" + "=" * 75)
@@ -401,7 +452,8 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
     print(f"2. Base Model (Full Context Prompt)  : EM={stats['base_full']['em']/n*100:5.1f}% | F1={stats['base_full']['f1']/n*100:5.1f}% | Sub={stats['base_full']['sub']/n*100:5.1f}%")
     print(f"3. Meta-MoLE-TTT (Scratchpad Memory) : EM={stats['mole_mem']['em']/n*100:5.1f}% | F1={stats['mole_mem']['f1']/n*100:5.1f}% | Sub={stats['mole_mem']['sub']/n*100:5.1f}%")
     if compare_perk:
-        print(f"4. Single-LoRA TTT (PERK-style)      : EM={stats['perk_ablation']['em']/n*100:5.1f}% | F1={stats['perk_ablation']['f1']/n*100:5.1f}% | Sub={stats['perk_ablation']['sub']/n*100:5.1f}%")
+        print(f"4. Meta-MoLE (No Reader, eta=0.1)    : EM={stats['no_reader_ablation']['em']/n*100:5.1f}% | F1={stats['no_reader_ablation']['f1']/n*100:5.1f}% | Sub={stats['no_reader_ablation']['sub']/n*100:5.1f}%")
+        print(f"5. Vanilla Single-LoRA TTT (No Meta) : EM={stats['vanilla_single_lora']['em']/n*100:5.1f}% | F1={stats['vanilla_single_lora']['f1']/n*100:5.1f}% | Sub={stats['vanilla_single_lora']['sub']/n*100:5.1f}%")
     if suite == "niah":
         print("-" * 75)
         print("NIAH DEPTH BREAKDOWN (Meta-MoLE-TTT Scratchpad):")

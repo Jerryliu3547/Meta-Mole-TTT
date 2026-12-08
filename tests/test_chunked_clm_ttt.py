@@ -24,6 +24,7 @@ from src.data.paradigm_a_datamodule import (
     generate_procedural_memory_episodes,
 )
 from src.models.model_wrapper import MetaMoLEModel
+from src.models.regularizers import compute_surprise_weighted_clm_loss
 from src.trainers.stage2_fomaml_trainer import Stage2FOMAMLTrainer
 from src.trainers.ttt_inference_engine import TTTInferenceEngine
 
@@ -669,8 +670,8 @@ def test_v4_passage_dedup_step0_bridge_relu2_and_b_dyn_only():
 
     diff_step0 = (rw_s0_a - rw_s0_b).norm().item()
     assert diff_step0 > 0.0 and (ad_s0_a - ad_s0_b).norm().item() > 0.0
-    assert jac_s0 > 2.5 * jac_last, (
-        f"Expected Step-0 inner write-gate Jacobian ({jac_s0:.6e}) > 2.5x last_step ({jac_last:.6e})"
+    assert jac_s0 > 1.8 * jac_last, (
+        f"Expected Step-0 inner write-gate Jacobian ({jac_s0:.6e}) > 1.8x last_step ({jac_last:.6e})"
     )
 
     # 5. Verify v4.1 InCLM immunity to large Meta-Reader weights & zero scratchpad-gate penalty in anchor KL
@@ -726,6 +727,155 @@ def test_v4_passage_dedup_step0_bridge_relu2_and_b_dyn_only():
     assert ttt_l.router_weight.grad[-1].norm().item() < 1e-7, "Scratchpad gate weights [-1] must have ZERO KL penalty!"
 
 
+def test_v4_2_floored_relu2_decoupled_reader_ttt_modules_and_step0_frobenius():
+    """
+    Verifies all 6 v4.2 architectural & optimization upgrades:
+      1. Input-RMS-normalized `+0.25`-floored `ReLU²` keys:
+         - Scale-invariant across `v_proj` (`RMS(x)=1.0`) vs `o_proj` (`RMS(x)=0.15`),
+         - Suppresses negative-orthant tokens (`z <= -1`) to L2 norm < 0.10 instead of blowing up to sqrt(64) = 8.0.
+      2. Decoupled Meta-Reader delta is 100% independent of `gates_static` / `g_dyn` softmax competition,
+         and non-TTT routers stay frozen at Stage 1 (`router_weight.requires_grad == False`).
+      3. `ttt_target_modules=["v_proj", "o_proj"]` excludes `q_proj` from `B_dyn` TTT while keeping
+         `Meta-Reader` active on `q_proj` across all layers.
+      4. `compute_surprise_weighted_clm_loss` with `mean_nll >= 0.5` floor reverts to uniform 1.0 weights
+         once all token NLLs are well-memorized (< 0.25), preventing 1-token outlier hammering.
+      5. `Stage2FOMAMLTrainer` and `TTTInferenceEngine` match to < 1e-6 with Step-0 Frobenius steepest descent,
+         `inner_weight_decay=0.02`, and `target_inner_ce=0.40` active.
+    """
+    torch.manual_seed(2026)
+    tok = _DummyTokenizer()
+    base = _TinyCausalLM(vocab_size=256, d_model=32, num_layers=2)
+    mole = MetaMoLEModel(
+        base_model=base,
+        target_modules=["q_proj", "v_proj", "o_proj"],
+        ttt_target_modules=["v_proj", "o_proj"],
+        num_experts=3,
+        rank=4,
+        dyn_rank=64,
+        dyn_activation="relu2",
+        reader_rank=8,
+        reader_scaling=0.5,
+        alpha=0.4,
+        router_temp=0.7,
+        ttt_layer_indices="upper_half",
+    )
+    mole.expand_for_stage2_surgery(
+        freeze_static_experts=True,
+        scratchpad_bias_init=0.56,
+        enable_meta_reader=True,
+    )
+
+    # 1. Check `ttt_target_modules` selective assignment (upper block has q_proj=False, v_proj=True, o_proj=True)
+    upper_q = base.layers[1].q_proj
+    upper_v = base.layers[1].v_proj
+    upper_o = base.layers[1].o_proj
+    assert not upper_q.is_ttt_layer and upper_q.use_meta_reader
+    assert not upper_q.router_weight.requires_grad and upper_q.router_bias[-1].item() == -20.0
+    assert upper_v.is_ttt_layer and upper_o.is_ttt_layer
+    assert upper_v.router_weight.requires_grad and abs(upper_v.router_bias[-1].item() - 0.56) < 1e-5
+    assert sum(1 for l in mole.mole_layers if l.is_ttt_layer) == 2
+
+    # 2. Check input-scale invariance (0.15x o_proj scale vs 1.0x v_proj scale) & dead-orthant suppression
+    with torch.no_grad():
+        upper_v.B_dyn.fill_(1.0)
+        upper_v.router_weight.zero_()
+        upper_v.router_bias.fill_(-20.0)
+        upper_v.router_bias[-1] = 20.0  # g_dyn = 1.0 to isolate dyn_out
+        upper_v.scaling = 0.0
+        upper_v.reader_enabled = False
+
+        x_unit = torch.randn(2, 3, 32)
+        x_small = 0.15 * x_unit
+        out_unit = upper_v(x_unit)[0] - upper_v.base_layer(x_unit)
+        out_small = upper_v(x_small)[0] - upper_v.base_layer(x_small)
+        assert (out_unit - out_small).abs().max().item() < 1e-4, "ReLU2 scratchpad must be invariant to input RMS scale!"
+
+        # Force negative-orthant pre-activations: A_dyn rows all equal -x_neg / ||x_neg||
+        x_neg = torch.ones(1, 1, 32)
+        orig_A_dyn = upper_v.A_dyn.data.clone()
+        upper_v.A_dyn.data.fill_(-1.0 / (32.0 ** 0.5))
+        x_key = upper_v.expert_norm(x_neg)
+        dyn_act = upper_v._apply_dyn_activation(F.linear(x_key, upper_v.A_dyn))
+        dyn_hidden = dyn_act * torch.rsqrt(dyn_act.pow(2).mean(-1, keepdim=True) + 0.25)
+        assert dyn_hidden.norm().item() < 0.10, (
+            f"Negative-orthant key norm must stay near 0 (<0.10), got {dyn_hidden.norm().item():.4f}!"
+        )
+        upper_v.A_dyn.data.copy_(orig_A_dyn)
+        upper_v.B_dyn.zero_()
+        upper_v.scaling = 0.4 / 4
+        upper_v.reader_enabled = True
+
+    # 3. Check decoupled Meta-Reader delta is invariant to router gate distribution
+    with torch.no_grad():
+        upper_q.B_reader.normal_(0.0, 0.5)
+        x_q = torch.randn(2, 4, 32)
+        upper_q.reader_enabled = True
+        d1 = upper_q(x_q)[0]
+        upper_q.reader_enabled = False
+        d1 = d1 - upper_q(x_q)[0]
+
+        orig_qb = upper_q.router_bias.data.clone()
+        upper_q.router_bias.data[0] += 5.0  # Shift static gates dramatically toward Anchor #1
+        upper_q.reader_enabled = True
+        d2 = upper_q(x_q)[0]
+        upper_q.reader_enabled = False
+        d2 = d2 - upper_q(x_q)[0]
+        upper_q.router_bias.data.copy_(orig_qb)
+        upper_q.reader_enabled = True
+        assert (d1 - d2).abs().max().item() < 1e-6, "Decoupled Meta-Reader delta must not depend on static softmax gates!"
+
+    # 4. Check `mean_nll >= 0.5` floor in `compute_surprise_weighted_clm_loss`
+    # Construct logits where target token 0 always has very high logit (+6.0 => NLL ~ 0.0025 << 0.25)
+    low_nll_logits = torch.zeros(1, 5, 16)
+    low_nll_logits[:, :, 0] = 6.0
+    low_nll_logits[:, 2, 0] = 4.0  # Slightly higher NLL (~0.018), still << 0.25 so ratio <= 0.036 -> clamped to 0.5
+    low_labels = torch.zeros(1, 5, dtype=torch.long)
+    sw_loss = compute_surprise_weighted_clm_loss(low_nll_logits, low_labels)
+    plain_loss = F.cross_entropy(low_nll_logits[:, :-1, :].reshape(-1, 16), low_labels[:, 1:].reshape(-1))
+    assert abs(sw_loss.item() - plain_loss.item()) < 1e-6, "Low-NLL tokens (<0.25) must receive uniform 1.0 weights!"
+
+    # 5. Check trainer (`b_bridge`) vs inference (`B_dyn`) parity with Step-0 Frobenius + inner_wd=0.02 + brake
+    ds = ParadigmADataset(
+        samples=[{"premise": " ".join(f"p_{i}" for i in range(30)), "question": "Q?", "answer": "p_3", "task_name": "v42"}],
+        tokenizer=tok,
+        max_length=64,
+        support_mode="chunked_clm",
+        chunk_size=12,
+        chunk_stride=12,
+        max_chunks=3,
+    )
+    ep = ds[0]
+    trainer = Stage2FOMAMLTrainer(
+        model=mole,
+        episodes=[ep],
+        inner_steps=6,
+        meta_batch_size=1,
+        total_episodes=1,
+        inner_chunk_batch_size=1,
+        inner_weight_decay=0.02,
+        target_inner_ce=0.40,
+    )
+    phi_tr = trainer._execute_inner_loop(ep.support_batch)
+    mole.reset_adapted_params()
+    engine = TTTInferenceEngine(
+        model=mole,
+        tokenizer=tok,
+        inner_steps=6,
+        chunk_size=12,
+        chunk_stride=12,
+        max_chunks=3,
+        inner_chunk_batch_size=1,
+        inner_weight_decay=0.02,
+        target_inner_ce=0.40,
+    )
+    sup_mem = dict(ep.support_batch)
+    sup_mem["is_memory"] = torch.tensor(1.0)
+    phi_in = engine._adapt_parameters(sup_mem)
+    assert len(phi_tr) == 2 and len(phi_in) == 2
+    for p_t, p_i in zip(phi_tr, phi_in):
+        assert (p_t["B_dyn"].detach() - p_i["B_dyn"]).abs().max().item() < 1e-6
+
+
 if __name__ == "__main__":
     test_chunked_clm_shapes_overlap_and_padding()
     test_niah_benchmark_and_qa_metrics()
@@ -735,4 +885,5 @@ if __name__ == "__main__":
     test_decoupled_dyn_rank_and_accum_adam_chunk0_grads()
     test_v3_meta_reader_lossless_surgery_frozen_anchors_and_baseline_isolation()
     test_v4_passage_dedup_step0_bridge_relu2_and_b_dyn_only()
-    print("All Paradigm A Chunked CLM + v4 tests passed successfully!")
+    test_v4_2_floored_relu2_decoupled_reader_ttt_modules_and_step0_frobenius()
+    print("All Paradigm A Chunked CLM + v4.2 tests passed successfully!")

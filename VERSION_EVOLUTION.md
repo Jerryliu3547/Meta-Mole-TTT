@@ -14,7 +14,8 @@
 | **`v1.5` (A/B)** | Controlled FOMAML vs. Full 2nd-Order MAML (`maml_mode="full"`, cycling chunks, `rank=8`, SGD) | — | — | FOMAML: `0.0% / 6.7% / 16.7%`<br/>Full MAML: `0.0% / 6.7% / 16.7%` (`start` Sub `50%`, `mid/end` `0%`) | — | NIAH (`N=12`): `16.7% / 38.7% / 83.3%` |
 | **`v2`** | De-confounded `6×3` NIAH, `dyn_rank=32`, Surprise CLM, `accum_chunks=True`, Frobenius-Matched Inner Adam (`N=6`) | `6.0% / 18.1%` (`Sub=40%`) | `6.0% / 12.8%` (`Sub=18%`) | `22.2% / 22.4% / 27.8%` (`N=18`) | SQuAD: `2.0% / 14.5%`<br/>HotpotQA: `6.0% / 16.6%`<br/>NIAH: `27.8% / 27.8%` | SQuAD: `42.0% / 54.2%`<br/>HotpotQA: `18.0% / 26.5%`<br/>NIAH: `77.8% / 81.5%` |
 | **`v3`** | `num_experts: 6 → 3` + All-24-Layer Outer **Meta-Reader LoRA** (`rank=16`, fixed at test time) + Lower-Layer Dead-Gate Fix (`b_{N+1}=-20`) | **`28.0% / 39.0%`** (**70.7%** of Full-Context F1; **14×** PERK EM) | **`16.0% / 25.2%`** (**95.1%** of Full-Context F1; **2×** PERK EM) | *(Evaluated via SQuAD & HotpotQA 50-item suites)* | SQuAD: `2.0% / 15.4%`<br/>HotpotQA: `8.0% / 19.1%` | SQuAD: `42.0% / 55.2%`<br/>HotpotQA: `18.0% / 26.5%` |
-| **`v4` (Current)** | Unique-Passage Dedup & Shuffle + **Step-0 Straight-Through Write Bridge** + **`B_dyn`-Only Fast Weights** + **Sparse `ReLU²` Keys (`dyn_rank=64`)** | *Pending Colab L4 run (`v4_mixed_600ep`)* | *Pending Colab L4 run (`v4_mixed_600ep`)* | *Pending Colab L4 run (`v4_mixed_600ep`)* | *Pending* | *Pending* |
+| **`v4.1`** | Unique-Passage Dedup & Shuffle + Step-0 Bridge + `B_dyn`-Only TTT + Sparse `ReLU²` Keys (`dyn_rank=64`) + Reader Phase Separation | Beat `v3` & `Base Full` on HotpotQA (`CLM 0.22–0.65`), but regressed on 1-chunk SQuAD (`CLM → 0.03` over-sharpening + dead-orthant noise blowup) | Beat `v3` & `Base Full` | Sibling-entity swaps (`q/k` CLM drift) | — | — |
+| **`v4.2` (Current)** | Input-RMS `+0.25`-Floored `ReLU²` + Decoupled Meta-Reader (`scale=0.5`) + Value/FFN-Only `B_dyn` (`v,o,up,down`) + Step-0 Frobenius Descent + `max_mb_ce` Brake & `wd=0.02` + `temp=0.7` | *Pending Colab L4 run (`v4_2_mixed_600ep`)* | *Pending Colab L4 run (`v4_2_mixed_600ep`)* | *Pending Colab L4 run (`v4_2_mixed_600ep`)* | Row 4 (`No Reader`) + Row 5 (`Vanilla Single-LoRA`) | *Pending* |
 
 ---
 
@@ -166,3 +167,32 @@ To fix the exact 3 bottlenecks diagnosed after `v3`—maximizing article diversi
   1. **Strict Reader Phase Separation:** `set_reader_enabled(False)` inside `_execute_inner_loop` and `TTTInferenceEngine._adapt_parameters` (`InCLM_start` is now **mathematically invariant** to `B_reader`, locked at natural English perplexity `~3.8–5.0` forever!), while `Meta-Reader` turns ON exclusively at query/generation time (with unit-row-normalized `A_reader`, `reader_scaling: 1.0`, `weight_decay: 0.05`).
   2. **Stage-1 Conditional Static Router Anchor (`_last_anchor_kl`):** Snapshots frozen `(router_weight_anchor, router_bias_anchor)` from Stage 1 at surgery and computes $D_{\text{KL}}(p_{\text{anc}}(x) \,\|\, g_{1..N}(x) / \sum_{j=1}^N g_j(x))$ on `x.detach()`, anchoring static experts across all 24 layers with **exact zero gradient (`0.0`)** w.r.t. the scratchpad gate $g_{\text{dyn}}$.
   3. **Calibrated Meta-LRs:** `meta_lr_gate: 1.5e-4`, `meta_lr_scratchpad: 2.0e-4`, `meta_lr_reader: 1.5e-4`, `meta_lr_eta: 1.0e-3`.
+
+---
+
+## `v4.2` (Current): Floored `ReLU²` Keys, Decoupled Meta-Reader, Value/FFN-Only `B_dyn` & Step-0 Frobenius Descent
+
+### 1. Why We Implemented It (6 Post-`v4.1` Mechanical Bottlenecks)
+While `v4.1` stabilized Stage 2 (`InCLM` stayed healthy and HotpotQA beat both `v3` and `Base Full`), SQuAD regressed behind `v3` and NIAH exhibited sibling-entity swaps (`Berlin`/`Tokyo` for `Lisbon`) due to six interacting mechanics:
+1. **Negative-Orthant `RMSNorm(eps=1e-6)` Noise Blowup:** When an unmatched token projected into the negative orthant ($z \le 0$), `0.01 * SiLU(z) ≈ -0.002` was rescaled by `ParameterFreeRMSNorm(eps=1e-6)` up to L2 norm $\sqrt{64} = 8.0$, firing `B_dyn`'s top singular vector (`"Arizona Cardinals"`). Meanwhile, a bare `+1.0` floor without pre-normalizing `x` would starve `o_proj` (`RMS(x) ≈ 0.20` $\implies z^4 \approx 0.0024$) by `~20×`.
+2. **Meta-Reader vs. `g_dyn` / `_last_anchor_kl` Tug-of-War:** Multiplying `reader_out` by `gates_static[..., -1:]` starved the reader whenever `g_dyn` opened (`1 - g_dyn ≈ 0.52 → g_3 ≈ 0.17`) and triggered `_last_anchor_kl` penalties whenever the router tried to boost `g_3`.
+3. **Passage CLM Pollution on `q_proj` / `k_proj`:** Writing unsupervised passage CLM updates into `q_proj`/`k_proj` bent query self-attention scores $Q K^\top$ toward high-frequency passage collocations instead of the queried subject (`"Charlie"` vs. `"Alice"`).
+4. **Step-0 Adam `1 / |g|` Meta-Gradient Inversion:** At `step_t == 0`, $\hat{m}_0 / \max(\sqrt{\hat{v}_0}, 0.25\,\text{rms}) = g_0 / \max(|g_0|, 0.25\,\text{rms})$ flattened active entity writes above `0.25 * rms` to `±1` in forward and weighted weak background slots up to `10×` stronger than salient entity slots in `step0_st` backward.
+5. **1-Chunk Over-Sharpening (`CLM → 0.03`) & Train–Test Step Mismatch:** Running `inference.inner_steps: 12` (vs. `stage2.inner_steps: 6`) with `mean_nll.clamp(min=1e-4)` hammered 1-chunk SQuAD passages down to `0.03`, exaggerating 1–2 outlier tokens. (Conversely, a hard `break` on global `mean_step_ce <= 0.35` would prematurely abort on 1,024-token NIAH haystacks while the single needle token still had high NLL.)
+6. **Surgery Temperature Mismatch (`router_temp: 1.0` vs. Stage-1 `temp_end: 0.7`) & Conflated Row-4 Baseline:** Stage 1 annealed to `0.7` while Stage 2/eval loaded at `1.0`, and Row 4 previously reused Stage 2's meta-trained `A_dyn` and `g_dyn`.
+
+### 2. What Was Done
+1. **Input-RMS-Normalized, `+0.25`-Floored `ReLU²` Keys (`src/models/meta_mole_layer.py`):**
+   - Removed the unused duplicate `_apply_dyn_activation` from `ParameterFreeRMSNorm`.
+   - Normalized `x_key = self.expert_norm(x)` before `curr_A_dyn` (equalizing $\operatorname{Var}(z) = 1.0$ across `v, o, up, down`) and replaced output `eps=1e-6` with `dyn_act * torch.rsqrt(dyn_act.pow(2).mean(-1, keepdim=True) + 0.25)`.
+2. **Decoupled Meta-Reader & Frozen Non-TTT Routers (`src/models/meta_mole_layer.py`, `configs/paradigm_a_qwen05b.yaml`):**
+   - Removed `gate_reader = gates_static[..., -1:]` (`total_out += reader_scaling * reader_out`, `reader_scaling: 0.5`, `meta_lr_reader: 2.0e-4`), froze `router_weight/bias` on all non-TTT projections (`router_grad = bool(self.is_ttt_layer)`), and skipped `_last_anchor_kl` during inner CLM and on frozen routers.
+3. **Value & FFN-Only `B_dyn` (`src/models/model_wrapper.py`, `run_paradigm_a.py`, `configs/paradigm_a_qwen05b.yaml`):**
+   - Added `ttt_target_modules: ["v_proj", "o_proj", "up_proj", "down_proj"]` while keeping all 6 projections (`q, k, v, o, up, down`) in `target_modules` for Stage-1 checkpoint compatibility and all-layer `Meta-Reader` query attention steering (~33% less TTT compute/VRAM).
+4. **Step-0 Frobenius Steepest Descent (`src/trainers/stage2_fomaml_trainer.py`, `src/trainers/ttt_inference_engine.py`):**
+   - On `step_t == 0`, used `step_dir = g_in / (||g_det||_F + 1e-6)` while seeding `m_b, v_b` for RMS-floored Adam on `step_t = 1..K-1`.
+5. **Symmetric Short-Passage Calibration (`regularizers.py`, `stage2_fomaml_trainer.py`, `ttt_inference_engine.py`, YAML):**
+   - Matched `inference.inner_steps: 6` to `stage2.inner_steps: 6`, added `inner_weight_decay: 0.02` (`0.98 * B`), floored `mean_nll.clamp(min=0.5)`, and added a symmetric hardest-chunk saturation brake `step_scale = min(1.0, max(0.10, max_mb_ce / 0.40))` (`step_t > 0`) in both trainer and inference engine.
+6. **Temperature Alignment & Transparent 5-Row Ablation Ladder (`configs/paradigm_a_qwen05b.yaml`, `run_paradigm_a.py`):**
+   - Set `router_temp: 0.7` (matching `stage1.temp_end: 0.7`) and `scratchpad_bias_init: 0.56` (`0.56 / 0.7 = 0.80`).
+   - Split `--compare-perk` into **Row 4: `Meta-MoLE (No Reader, eta=0.1)`** and **Row 5: `Vanilla Single-LoRA TTT (No Meta)`** (fresh orthogonal `A_dyn`, linear identity key, fixed `g_dyn = 1.0`, `scaling = 0`, Reader OFF).

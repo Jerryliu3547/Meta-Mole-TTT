@@ -188,7 +188,8 @@ def compute_surprise_weighted_clm_loss(
     )
     valid_nll = per_tok_nll[valid_mask]
     with torch.no_grad():
-        mean_nll = valid_nll.mean().clamp(min=1e-4)
+        # Floor mean_nll at 0.5 so nearly-memorized short passages smoothly revert toward uniform 1.0 weights
+        mean_nll = valid_nll.mean().clamp(min=0.5)
         raw_w = torch.clamp(valid_nll / mean_nll, min=min_weight, max=max_weight)
         weights = raw_w / raw_w.mean().clamp(min=1e-6)
     return (valid_nll * weights).mean()
