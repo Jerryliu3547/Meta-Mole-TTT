@@ -15,7 +15,8 @@
 | **`v2`** | De-confounded `6×3` NIAH, `dyn_rank=32`, Surprise CLM, `accum_chunks=True`, Frobenius-Matched Inner Adam (`N=6`) | `6.0% / 18.1%` (`Sub=40%`) | `6.0% / 12.8%` (`Sub=18%`) | `22.2% / 22.4% / 27.8%` (`N=18`) | SQuAD: `2.0% / 14.5%`<br/>HotpotQA: `6.0% / 16.6%`<br/>NIAH: `27.8% / 27.8%` | SQuAD: `42.0% / 54.2%`<br/>HotpotQA: `18.0% / 26.5%`<br/>NIAH: `77.8% / 81.5%` |
 | **`v3`** | `num_experts: 6 → 3` + All-24-Layer Outer **Meta-Reader LoRA** (`rank=16`, fixed at test time) + Lower-Layer Dead-Gate Fix (`b_{N+1}=-20`) | **`28.0% / 39.0%`** (**70.7%** of Full-Context F1; **14×** PERK EM) | **`16.0% / 25.2%`** (**95.1%** of Full-Context F1; **2×** PERK EM) | *(Evaluated via SQuAD & HotpotQA 50-item suites)* | SQuAD: `2.0% / 15.4%`<br/>HotpotQA: `8.0% / 19.1%` | SQuAD: `42.0% / 55.2%`<br/>HotpotQA: `18.0% / 26.5%` |
 | **`v4.1`** | Unique-Passage Dedup & Shuffle + Step-0 Bridge + `B_dyn`-Only TTT + Sparse `ReLU²` Keys (`dyn_rank=64`) + Reader Phase Separation | Beat `v3` & `Base Full` on HotpotQA (`CLM 0.22–0.65`), but regressed on 1-chunk SQuAD (`CLM → 0.03` over-sharpening + dead-orthant noise blowup) | Beat `v3` & `Base Full` | Sibling-entity swaps (`q/k` CLM drift) | — | — |
-| **`v4.2` (Current)** | Input-RMS `+0.25`-Floored `ReLU²` + Decoupled Meta-Reader (`scale=0.5`) + Value/FFN-Only `B_dyn` (`v,o,up,down`) + Step-0 Frobenius Descent + `max_mb_ce` Brake & `wd=0.02` + `temp=0.7` | *Pending Colab L4 run (`v4_2_mixed_600ep`)* | *Pending Colab L4 run (`v4_2_mixed_600ep`)* | *Pending Colab L4 run (`v4_2_mixed_600ep`)* | Row 4 (`No Reader`) + Row 5 (`Vanilla Single-LoRA`) | *Pending* |
+| **`v4.2`** | Input-RMS `+0.25`-Floored `ReLU²` + Decoupled Meta-Reader (`scale=0.5`) + Value/FFN-Only `B_dyn` (`v,o,up,down`) + Step-0 Frobenius Descent + `temp=0.7` | Passage 1 matched Full Context (`54.8%` vs `56.8%` F1), but 1-Q outer loop allowed Passage 2 `"Dallas Cowboys"` collapse & fixed `K=6` under-wrote 10-chunk HotpotQA (`1.5`) while over-writing 1-chunk SQuAD (`0.05`) | Under-converged on 10-chunk (`K=6`) / over-converged on 5-chunk (`K=12`) | `Inventory Math` `3/3` depths; lookup sibling collisions | Row 4 (`No Reader`) + Row 5 (`Vanilla Single-LoRA`) | — |
+| **`v4.3` (Current)** | **Multi-Query Outer Loop (`Q=4` SQuAD, All-Sibling NIAH)** + Per-Query CE/Margin + **$\sqrt{M}$ Adaptive Steps $K(M)$** + Cold-Start-Safe `top10_nll / 1.8` Damper + `max_chunks=8` + `squad_diverse` | *Pending Colab L4 run (`v4_3_mixed_600ep`)* | *Pending Colab L4 run (`v4_3_mixed_600ep`)* | *Pending Colab L4 run (`v4_3_mixed_600ep`)* | Row 4 + Row 5 | *Pending* |
 
 ---
 
@@ -170,7 +171,7 @@ To fix the exact 3 bottlenecks diagnosed after `v3`—maximizing article diversi
 
 ---
 
-## `v4.2` (Current): Floored `ReLU²` Keys, Decoupled Meta-Reader, Value/FFN-Only `B_dyn` & Step-0 Frobenius Descent
+## `v4.2`: Floored `ReLU²` Keys, Decoupled Meta-Reader, Value/FFN-Only `B_dyn` & Step-0 Frobenius Descent
 
 ### 1. Why We Implemented It (6 Post-`v4.1` Mechanical Bottlenecks)
 While `v4.1` stabilized Stage 2 (`InCLM` stayed healthy and HotpotQA beat both `v3` and `Base Full`), SQuAD regressed behind `v3` and NIAH exhibited sibling-entity swaps (`Berlin`/`Tokyo` for `Lisbon`) due to six interacting mechanics:
@@ -196,3 +197,24 @@ While `v4.1` stabilized Stage 2 (`InCLM` stayed healthy and HotpotQA beat both `
 6. **Temperature Alignment & Transparent 5-Row Ablation Ladder (`configs/paradigm_a_qwen05b.yaml`, `run_paradigm_a.py`):**
    - Set `router_temp: 0.7` (matching `stage1.temp_end: 0.7`) and `scratchpad_bias_init: 0.56` (`0.56 / 0.7 = 0.80`).
    - Split `--compare-perk` into **Row 4: `Meta-MoLE (No Reader, eta=0.1)`** and **Row 5: `Vanilla Single-LoRA TTT (No Meta)`** (fresh orthogonal `A_dyn`, linear identity key, fixed `g_dyn = 1.0`, `scaling = 0`, Reader OFF).
+
+---
+
+## `v4.3` (Current): Multi-Query Outer Loop ($Q = 4$), $\sqrt{M}$ Adaptive Write Depth & Contextual Tail-NLL Damper
+
+### 1. Why We Implemented It (Post-`v4.2` Diagnosis)
+1. **Single-Query Outer Rank-1 Collapse:** Spending ~85% of Stage 2 compute compiling `B_dyn` and evaluating only $Q = 1$ question rewarded `A_dyn` whenever a single dominant entity (*"Dallas Cowboys"*, or one of *Alice/Bob/Charlie/David*) happened to match that 1 question, providing no within-episode interference penalty against overwriting sibling entities.
+2. **Fixed-$K$ Write-Depth Mismatch Across Document Lengths:** Under `accum_chunks=True` and unit-Frobenius step normalization, averaging $M$ quasi-orthogonal chunks gives each chunk $O(1/\sqrt{M})$ write energy per step—so fixed $K = 6$ drove 1-chunk SQuAD down to `0.05` while leaving 10-chunk HotpotQA under-written at `1.5` (and `stage2.max_chunks: 6` occasionally truncated tail Hop-2 paragraphs).
+3. **2-Paragraph Super Bowl Validation Bias:** Sequential `rajpurkar/squad` `validation[:50]` only covered 2 Super Bowl 50 paragraphs.
+*(Note: Autoregressive declarative `####` cue supervision was deliberately deferred out of `v4.3` to avoid noisy heuristic Wikipedia sentence targets and keep exact metric parity with `Base Full Context`.)*
+
+### 2. What Was Done
+1. **Multi-Query Outer Loop with Equal Per-Query CE & Contrastive Margin (`paradigm_a_datamodule.py`, `stage2_fomaml_trainer.py`):**
+   - Grouped `rajpurkar/squad` train by unique passage via fast Arrow columnar scanning (<0.2s over 87,599 rows) and sampled up to $Q = 4$ deduplicated human questions per passage (`200` passages $\to$ `~800` real human queries at zero extra inner-loop cost).
+   - Upgraded all 6 procedural NIAH families to query **all sibling entities** against the same `B_dyn` ($Q = 2$ distinct buyer CoT queries covering all 4 inventory items on `proc_math`; $Q = 3\text{--}4$ sibling queries on locations, codes, guard rules, flights, and allergies), keeping HotpotQA at $Q = 1$ genuine human multi-hop query.
+   - Added `_compute_per_query_ce` (`labels=None` forward pass to save ~250 MB duplicate vocab CE memory), weighting every query equally ($1/Q$) regardless of answer token count and applying the contrastive memory margin $\operatorname{ReLU}(\mathcal{L}_q - \mathcal{L}_{q,\text{ref}} + 0.15)$ **per query**.
+2. **$\sqrt{M}$ Chunk-Adaptive Steps & Cold-Start-Safe `top10_nll / 1.8` Damper (`regularizers.py`, `stage2_fomaml_trainer.py`, `ttt_inference_engine.py`, YAML):**
+   - Added shared `compute_adaptive_inner_steps`: $K(M) = \operatorname{clamp}(\operatorname{round}(3.5\sqrt{M}), 3, 14)$ ($K(1)=4$ for 1-chunk SQuAD, $K(3)=6$ for 512t NIAH, $K(8)=10$ for 8-chunk HotpotQA), matched 1:1 between Stage 2 (`max_chunks: 8`) and inference (overridable via `--inner-steps`).
+   - Added `compute_contextual_tail_nll` (`tail_frac=0.10`, calibrated denominator `target_tail_nll: 1.80` matching the $3.3\text{--}4.0\,\mu$ right-skewed tail scale at $\mu \approx 0.45$, skipping the first 4 cold-start boundary tokens of each chunk so irreducible prefix entropy never disables damping on short trailing chunks).
+3. **`squad_diverse` Validation Suite (`benchmarks.py`, `run_paradigm_a.py`):**
+   - Added `--suite squad_diverse` (1 question per unique validation article across 50–100 diverse Wikipedia topics) alongside `--suite squad` for historical `v2 → v4.3` tracking.

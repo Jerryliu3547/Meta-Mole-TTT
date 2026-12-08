@@ -8,7 +8,7 @@ from contextlib import nullcontext
 import math
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -18,6 +18,8 @@ from torch.optim import AdamW
 from ..data.episodic_collator import EpisodicTaskBatch
 from ..models.model_wrapper import MetaMoLEModel
 from ..models.regularizers import (
+    compute_adaptive_inner_steps,
+    compute_contextual_tail_nll,
     compute_dynamic_orthogonality_loss,
     compute_kl_trust_region_loss,
     compute_surprise_weighted_clm_loss,
@@ -71,6 +73,9 @@ class Stage2FOMAMLTrainer:
         write_bridge_mode: str = "step0_st",
         inner_weight_decay: float = 0.02,
         target_inner_ce: float = 0.40,
+        target_tail_nll: float = 1.80,
+        adaptive_inner_steps: bool = False,
+        adaptive_step_scale: float = 3.5,
         inner_grad_clip: float = 1.0,
         outer_grad_clip: float = 1.0,
         logging_episodes: int = 10,
@@ -101,6 +106,9 @@ class Stage2FOMAMLTrainer:
             raise ValueError(f"Unsupported write_bridge_mode='{write_bridge_mode}'. Choose 'step0_st' or 'last_step'.")
         self.inner_weight_decay = float(inner_weight_decay)
         self.target_inner_ce = float(target_inner_ce)
+        self.target_tail_nll = float(target_tail_nll)
+        self.adaptive_inner_steps = bool(adaptive_inner_steps)
+        self.adaptive_step_scale = float(adaptive_step_scale)
         self.inner_grad_clip = inner_grad_clip
         self._last_inner_stats: Dict[str, float] = {}
         self.outer_grad_clip = outer_grad_clip
@@ -180,7 +188,10 @@ class Stage2FOMAMLTrainer:
             for start in range(0, num_chunks, chunk_bs)
         ]
         num_mini_batches = len(chunk_slices)
-        total_inner_steps = self.inner_steps if self.accum_chunks else max(self.inner_steps, num_mini_batches)
+        if self.adaptive_inner_steps and self.accum_chunks and self.inner_steps > 0:
+            total_inner_steps = compute_adaptive_inner_steps(num_chunks, scale=self.adaptive_step_scale)
+        else:
+            total_inner_steps = self.inner_steps if self.accum_chunks else max(self.inner_steps, num_mini_batches)
 
         # Phase separation: disable query-only Meta-Reader during inner-loop raw prose CLM so
         # short-answer/<|im_end|> reader specialization never corrupts plain-text CLM perplexity!
@@ -263,6 +274,7 @@ class Stage2FOMAMLTrainer:
                 accum_grads: List[Optional[torch.Tensor]] = [None] * len(active_b_tensors)
                 step_ce_sum = 0.0
                 max_mb_ce = 0.0
+                max_mb_tail_nll = 0.0
 
                 sdpa_ctx = _math_sdpa_context() if retain_step_graph else nullcontext()
                 self.model.set_detach_reader(not retain_step_graph)
@@ -285,6 +297,10 @@ class Stage2FOMAMLTrainer:
                             step_ce_sum += mb_ce_val
                             if mb_ce_val > max_mb_ce:
                                 max_mb_ce = mb_ce_val
+                            if self.target_tail_nll > 0.0:
+                                mb_tail = compute_contextual_tail_nll(s_out.logits, mb_labels)
+                                if mb_tail > max_mb_tail_nll:
+                                    max_mb_tail_nll = mb_tail
 
                             for l_idx, layer in enumerate(self.model.mole_layers):
                                 if layer.is_ttt_layer and l_idx < len(s_out.router_gates_list):
@@ -311,9 +327,10 @@ class Stage2FOMAMLTrainer:
                     inner_ce_start = mean_step_ce
                 inner_ce_end = mean_step_ce
 
-                # Smooth saturation brake keyed on the hardest chunk mini-batch (prevents 1-chunk SQuAD 0.03
-                # over-sharpening while keeping full write strength on multi-chunk NIAH until the needle converges)
-                if step_t > 0 and self.target_inner_ce > 0.0:
+                # Smooth saturation brake keyed on contextualized top-10% entity tail NLL (threshold ~1.8)
+                if step_t > 0 and self.target_tail_nll > 0.0:
+                    step_scale = min(1.0, max(0.10, max_mb_tail_nll / self.target_tail_nll))
+                elif step_t > 0 and self.target_inner_ce > 0.0:
                     step_scale = min(1.0, max(0.10, max_mb_ce / self.target_inner_ce))
                 else:
                     step_scale = 1.0
@@ -611,12 +628,40 @@ class Stage2FOMAMLTrainer:
         }
         return current_phi
 
+    @staticmethod
+    def _compute_per_query_ce(
+        logits: torch.Tensor,
+        labels: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Computes equal-weighted per-query mean cross-entropy across `[Q, L_q]` queries with
+        zero-valid-token NaN protection so long answers cannot drown out 1-token sibling entities.
+        """
+        shift_logits = logits[..., :-1, :].contiguous()
+        shift_labels = labels[..., 1:].contiguous()
+        q_bsz, seq_len, vocab_sz = shift_logits.shape
+        per_tok_nll = F.cross_entropy(
+            shift_logits.view(-1, vocab_sz),
+            shift_labels.view(-1),
+            ignore_index=-100,
+            reduction="none",
+        ).view(q_bsz, seq_len)
+        valid = shift_labels != -100
+        row_valid = valid.sum(dim=-1)  # [Q]
+        row_ce = (per_tok_nll * valid).sum(dim=-1) / row_valid.clamp(min=1)
+        active_rows = row_valid > 0
+        if active_rows.any():
+            mean_ce = row_ce[active_rows].mean()
+        else:
+            mean_ce = logits.sum() * 0.0
+        return row_ce, active_rows, mean_ce
+
     def train_episode(self, episode: EpisodicTaskBatch) -> Dict[str, float]:
-        """Runs inner adaptation on support set, then computes outer loss on query set."""
+        """Runs inner adaptation on support set, then computes multi-query outer loss on query set."""
         # 1. Inner loop adaptation
         phi_k = self._execute_inner_loop(episode.support_batch)
 
-        # 2. Outer loop evaluation on Query set (inside MATH SDPA context for second-order backward)
+        # 2. Outer loop evaluation on Query set [Q, L_q] (pass labels=None to avoid duplicate vocab CE buffer)
         self.model.set_adapted_params(phi_k)
 
         q_input_ids = episode.query_batch["input_ids"].to(self.device)
@@ -627,9 +672,8 @@ class Stage2FOMAMLTrainer:
             q_out = self.model(
                 input_ids=q_input_ids,
                 attention_mask=q_mask,
-                labels=q_labels,
             )
-            outer_ce = q_out.loss
+            row_ce, active_rows, outer_ce = self._compute_per_query_ce(q_out.logits, q_labels)
 
             # Collect Stage-1 static router trust-region KL from q_out BEFORE reset_adapted_params clears it
             outer_kl = torch.tensor(0.0, device=self.device)
@@ -641,11 +685,12 @@ class Stage2FOMAMLTrainer:
                         kl_layers += 1
                 outer_kl_mean = outer_kl / max(1, kl_layers)
 
-            # Reference unadapted query loss (B_dyn = 0, Meta-Reader active) for pure memory-gain measurement
+            # Reference unadapted query loss (B_dyn = 0, Meta-Reader active) for pure per-query memory gain
             with torch.no_grad():
                 self.model.reset_adapted_params()
-                q_ref_out = self.model(input_ids=q_input_ids, attention_mask=q_mask, labels=q_labels)
-                ref_ce = q_ref_out.loss.detach() if q_ref_out.loss is not None else outer_ce.detach()
+                q_ref_out = self.model(input_ids=q_input_ids, attention_mask=q_mask)
+                ref_row_ce, _, ref_ce_t = self._compute_per_query_ce(q_ref_out.logits, q_labels)
+                ref_ce = ref_ce_t.detach()
 
             if not self.adapt_only_b_dyn:
                 num_static = self.model.mole_layers[0].num_experts if self.model.mole_layers else None
@@ -666,8 +711,12 @@ class Stage2FOMAMLTrainer:
                 if ttt_cnt > 0:
                     outer_ortho = outer_ortho / ttt_cnt
 
-            # Contrastive memory margin: encourage adapted model to strictly beat unadapted reference
-            margin_loss = F.relu(outer_ce - ref_ce + 0.15)
+            # Per-query contrastive memory margin: every queried sibling entity must beat its own unadapted ref!
+            if active_rows.any():
+                margin_loss = F.relu(row_ce[active_rows] - ref_row_ce.detach()[active_rows] + 0.15).mean()
+            else:
+                margin_loss = outer_ce * 0.0
+
             outer_loss = (
                 outer_ce
                 + 0.25 * margin_loss
@@ -687,6 +736,8 @@ class Stage2FOMAMLTrainer:
             "outer_kl": outer_kl_mean.item(),
             "outer_ortho": outer_ortho.item(),
             "outer_loss": outer_loss.item(),
+            "num_queries": float(int(active_rows.sum().item())),
+            "total_inner_steps": self._last_inner_stats.get("total_inner_steps", float(self.inner_steps)),
             "inner_ce_start": self._last_inner_stats.get("inner_ce_start", 0.0),
             "inner_ce_end": self._last_inner_stats.get("inner_ce_end", 0.0),
             "mean_gate_dyn": self._last_inner_stats.get("mean_gate_dyn", 0.0),

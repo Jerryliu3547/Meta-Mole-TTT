@@ -448,6 +448,50 @@ def _build_niah_benchmark(
     return items
 
 
+def _select_diverse_squad_items(raw, num_samples: int, seed: int = 42) -> List[BenchmarkItem]:
+    """Deterministically shuffles SQuAD validation and selects 1 question per unique passage."""
+    if hasattr(raw, "shuffle"):
+        shuffled = raw.shuffle(seed=seed)
+    else:
+        shuffled = list(raw)
+        random.Random(seed).shuffle(shuffled)
+
+    items: List[BenchmarkItem] = []
+    overflow: List[BenchmarkItem] = []
+    seen_premises: set = set()
+    for idx, row in enumerate(shuffled):
+        premise = (row.get("context") or "").strip()
+        q = (row.get("question") or "").strip()
+        ans_texts = row.get("answers", {}).get("text", [])
+        a = ans_texts[0].strip() if ans_texts else ""
+        if not (premise and q and a):
+            continue
+        sig = " ".join(premise.split())[:300].lower()
+        bm = BenchmarkItem(
+            task_name=f"squad_diverse_val_{len(items)+1}",
+            context_premise=premise,
+            query_input=format_concise_query(q),
+            ground_truth=a,
+        )
+        if sig not in seen_premises:
+            seen_premises.add(sig)
+            items.append(bm)
+            if len(items) >= num_samples:
+                break
+        elif len(overflow) < num_samples:
+            overflow.append(
+                BenchmarkItem(
+                    task_name=f"squad_diverse_overflow_{idx+1}",
+                    context_premise=premise,
+                    query_input=format_concise_query(q),
+                    ground_truth=a,
+                )
+            )
+    if len(items) < num_samples and overflow:
+        items.extend(overflow[: num_samples - len(items)])
+    return items
+
+
 def load_paradigm_a_benchmark(
     suite: str = "hotpotqa",
     num_samples: int = 18,
@@ -458,7 +502,8 @@ def load_paradigm_a_benchmark(
     Loads Paradigm A (Document/Book -> Scratchpad -> Isolated Question) evaluation suites:
       - 'sample': 6 built-in short sanity items
       - 'niah': Offline Needle-in-a-Haystack at `haystack_tokens` length (balanced 6x3 grid)
-      - 'squad': Real Wikipedia reading comprehension (`rajpurkar/squad`, validation)
+      - 'squad': Real Wikipedia reading comprehension (`rajpurkar/squad`, sequential validation)
+      - 'squad_diverse': Deduplicated Wikipedia QA (`rajpurkar/squad`, 1 question per unique passage)
       - 'hotpotqa': Real multi-hop distractor QA (`hotpotqa/hotpot_qa`, validation)
       - 'quality': Real long-document / book-chapter QA (`emozilla/quality`, validation)
     Automatically falls back to 'niah' if Hugging Face Hub is unreachable.
@@ -522,6 +567,10 @@ def load_paradigm_a_benchmark(
                             ground_truth=a,
                         )
                     )
+        elif suite_key == "squad_diverse":
+            print(f"[Benchmark] Fetching {num_samples} unique-passage items from rajpurkar/squad (validation)...")
+            raw = load_dataset("rajpurkar/squad", split="validation")
+            items = _select_diverse_squad_items(raw, num_samples=num_samples, seed=seed)
         elif suite_key == "quality":
             print(f"[Benchmark] Fetching {num_samples} items from emozilla/quality (validation)...")
             raw = load_dataset("emozilla/quality", split="validation")

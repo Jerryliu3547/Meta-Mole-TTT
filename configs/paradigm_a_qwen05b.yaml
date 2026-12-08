@@ -49,13 +49,17 @@ stage2:
   surprise_weighting: true
   support_mode: "chunked_clm"
   haystack_tokens: 512
+  max_queries_per_passage: 4
   chunk_size: 256
   chunk_stride: 192
-  max_chunks: 6
+  max_chunks: 8
   inner_chunk_batch_size: 2
   inner_steps: 6
+  adaptive_inner_steps: true
+  adaptive_step_scale: 3.5
   inner_weight_decay: 0.02
   target_inner_ce: 0.40
+  target_tail_nll: 1.80
   meta_lr_gate: 1.5e-4
   meta_lr_scratchpad: 2.0e-4
   meta_lr_eta: 1.0e-3
@@ -81,8 +85,11 @@ inference:
   max_chunks: 32
   inner_chunk_batch_size: 2
   inner_steps: 6
+  adaptive_inner_steps: true
+  adaptive_step_scale: 3.5
   inner_weight_decay: 0.02
   target_inner_ce: 0.40
+  target_tail_nll: 1.80
   use_memory_eta_floor: false
   eval_suite: "hotpotqa"
   eval_num_samples: 18

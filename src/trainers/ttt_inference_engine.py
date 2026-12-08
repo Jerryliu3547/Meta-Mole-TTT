@@ -19,6 +19,8 @@ from ..data.paradigm_a_datamodule import (
 )
 from ..models.model_wrapper import MetaMoLEModel
 from ..models.regularizers import (
+    compute_adaptive_inner_steps,
+    compute_contextual_tail_nll,
     compute_dynamic_orthogonality_loss,
     compute_kl_trust_region_loss,
     compute_surprise_weighted_clm_loss,
@@ -49,6 +51,9 @@ class TTTInferenceEngine:
         adapt_only_b_dyn: bool = True,
         inner_weight_decay: float = 0.02,
         target_inner_ce: float = 0.40,
+        target_tail_nll: float = 1.80,
+        adaptive_inner_steps: bool = False,
+        adaptive_step_scale: float = 3.5,
         use_memory_eta_floor: bool = False,
         device: Optional[torch.device] = None,
     ):
@@ -69,6 +74,9 @@ class TTTInferenceEngine:
         self.adapt_only_b_dyn = bool(adapt_only_b_dyn)
         self.inner_weight_decay = float(inner_weight_decay)
         self.target_inner_ce = float(target_inner_ce)
+        self.target_tail_nll = float(target_tail_nll)
+        self.adaptive_inner_steps = bool(adaptive_inner_steps)
+        self.adaptive_step_scale = float(adaptive_step_scale)
         self.use_memory_eta_floor = use_memory_eta_floor
         self.ad_hoc_eta: Optional[float] = None
         self.last_adaptation_stats: Dict[str, float] = {}
@@ -170,7 +178,10 @@ class TTTInferenceEngine:
             for start in range(0, num_chunks, chunk_bs)
         ]
         num_mini_batches = len(chunk_slices)
-        total_inner_steps = self.inner_steps if self.accum_chunks else max(self.inner_steps, num_mini_batches)
+        if self.adaptive_inner_steps and self.accum_chunks and self.inner_steps > 0:
+            total_inner_steps = compute_adaptive_inner_steps(num_chunks, scale=self.adaptive_step_scale)
+        else:
+            total_inner_steps = self.inner_steps if self.accum_chunks else max(self.inner_steps, num_mini_batches)
 
         beta1 = 0.6 if self.inner_opt == "adam" else 0.5
         beta2 = 0.98
@@ -217,6 +228,7 @@ class TTTInferenceEngine:
                 accum_grads: List[Optional[torch.Tensor]] = [None] * len(b_phi)
                 step_ce_sum = 0.0
                 max_mb_ce = 0.0
+                max_mb_tail_nll = 0.0
 
                 for mb_idx in mb_indices:
                     c_start, c_end = chunk_slices[mb_idx]
@@ -235,6 +247,10 @@ class TTTInferenceEngine:
                     step_ce_sum += mb_ce_val
                     if mb_ce_val > max_mb_ce:
                         max_mb_ce = mb_ce_val
+                    if self.target_tail_nll > 0.0:
+                        mb_tail = compute_contextual_tail_nll(output.logits, mb_labels)
+                        if mb_tail > max_mb_tail_nll:
+                            max_mb_tail_nll = mb_tail
 
                     for l_idx, layer in enumerate(self.model.mole_layers):
                         if layer.is_ttt_layer and l_idx < len(output.router_gates_list):
@@ -254,7 +270,9 @@ class TTTInferenceEngine:
                     inner_ce_start = mean_step_ce
                 inner_ce_end = mean_step_ce
 
-                if step_t > 0 and self.target_inner_ce > 0.0:
+                if step_t > 0 and self.target_tail_nll > 0.0:
+                    step_scale = min(1.0, max(0.10, max_mb_tail_nll / self.target_tail_nll))
+                elif step_t > 0 and self.target_inner_ce > 0.0:
                     step_scale = min(1.0, max(0.10, max_mb_ce / self.target_inner_ce))
                 else:
                     step_scale = 1.0

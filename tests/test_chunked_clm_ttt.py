@@ -15,7 +15,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.data.benchmarks import compute_qa_metrics, load_paradigm_a_benchmark
+from src.data.benchmarks import _select_diverse_squad_items, compute_qa_metrics, load_paradigm_a_benchmark
 from src.data.paradigm_a_datamodule import (
     ParadigmADataset,
     _load_hf_reading_qa_samples,
@@ -24,7 +24,11 @@ from src.data.paradigm_a_datamodule import (
     generate_procedural_memory_episodes,
 )
 from src.models.model_wrapper import MetaMoLEModel
-from src.models.regularizers import compute_surprise_weighted_clm_loss
+from src.models.regularizers import (
+    compute_adaptive_inner_steps,
+    compute_contextual_tail_nll,
+    compute_surprise_weighted_clm_loss,
+)
 from src.trainers.stage2_fomaml_trainer import Stage2FOMAMLTrainer
 from src.trainers.ttt_inference_engine import TTTInferenceEngine
 
@@ -876,6 +880,156 @@ def test_v4_2_floored_relu2_decoupled_reader_ttt_modules_and_step0_frobenius():
         assert (p_t["B_dyn"].detach() - p_i["B_dyn"]).abs().max().item() < 1e-6
 
 
+def test_v4_3_multi_query_adaptive_steps_tail_nll_and_squad_diverse():
+    """
+    Verifies all v4.3 upgrades:
+      1. Chunk-adaptive step schedule K(M) = clamp(round(3.5 * sqrt(M)), 3, 14) gives
+         K(1)=4, K(3)=6, K(6)=9, K(8)=10, K(16)=14.
+      2. `compute_contextual_tail_nll` skips the first 4 cold-start boundary positions of each chunk
+         so irreducible chunk-start NLL spikes do not pin the damper high on memorized chunks.
+      3. Multi-query SQuAD grouping packs Q=4 distinct questions per unique passage, procedural NIAH
+         queries all sibling entities (Q=2 on proc_math covering all 4 items; Q=3..4 on lookups),
+         and `_select_diverse_squad_items` selects 1 question per unique validation passage.
+      4. `Stage2FOMAMLTrainer._compute_per_query_ce` weights uneven-length queries equally (1/Q),
+         handles zero-valid-token rows without NaN, and matches `TTTInferenceEngine` to < 1e-6 under
+         `adaptive_inner_steps=True`.
+    """
+    # 1. Verify K(M) analytical scaling points
+    assert compute_adaptive_inner_steps(1) == 4
+    assert compute_adaptive_inner_steps(3) == 6
+    assert compute_adaptive_inner_steps(6) == 9
+    assert compute_adaptive_inner_steps(8) == 10
+    assert compute_adaptive_inner_steps(16) == 14
+    assert compute_adaptive_inner_steps(64) == 14
+
+    # 2. Verify cold-start boundary skip in `compute_contextual_tail_nll`
+    # Sequence length 25 (24 shifted tokens > 16): positions 0..3 have huge cold-start NLL (~10.0),
+    # while contextualized positions 4..23 are well-memorized (target logit +6.0 => NLL ~ 0.0025).
+    logits_tail = torch.zeros(1, 25, 16)
+    labels_tail = torch.zeros(1, 25, dtype=torch.long)
+    logits_tail[:, 4:, 0] = 6.0  # Contextualized shifted positions 4..23 predict token 0 confidently
+    logits_tail[:, :4, 1] = 10.0  # Cold-start shifted positions 0..3 strongly predict wrong token 1 (NLL ~ 10.0)
+    tail_val = compute_contextual_tail_nll(logits_tail, labels_tail, tail_frac=0.10, skip_prefix=4, min_tail_tokens=4)
+    assert tail_val < 0.05, f"Cold-start positions 0..3 must be skipped; got tail_val={tail_val:.4f}"
+
+    # 3. Verify SQuAD multi-Q grouping (Q=4 distinct Qs per unique passage) & `squad_diverse` eval selector
+    mock_rows = []
+    for art_i in range(4):
+        ctx = f"Unique Wikipedia article {art_i} " + ("fact " * 20)
+        for q_i in range(6):
+            mock_rows.append({
+                "context": ctx,
+                "question": f"Question {q_i} about article {art_i}?",
+                "answers": {"text": [f"ans_{art_i}_{q_i}"]},
+            })
+        # Add an exact duplicate question to verify within-passage question deduplication
+        mock_rows.append({
+            "context": ctx,
+            "question": f"  question 0   about article {art_i}? ",
+            "answers": {"text": [f"ans_{art_i}_0"]},
+        })
+
+    grouped_squad = _load_hf_reading_qa_samples(
+        "squad", max_samples=4, seed=42, raw_override=mock_rows, max_queries_per_passage=4
+    )
+    assert len(grouped_squad) == 4
+    for ep_item in grouped_squad:
+        assert len(ep_item["queries"]) == 4
+        q_set = {q["question"].strip().lower() for q in ep_item["queries"]}
+        assert len(q_set) == 4, "All 4 grouped SQuAD queries per passage must be distinct!"
+
+    diverse_eval = _select_diverse_squad_items(mock_rows, num_samples=4, seed=42)
+    assert len(diverse_eval) == 4
+    assert len({it.context_premise for it in diverse_eval}) == 4, "squad_diverse must pick 1 Q per unique passage!"
+
+    # Verify procedural NIAH multi-query sibling coverage
+    proc_eps = generate_procedural_memory_episodes(num_episodes=6, seed=7)
+    assert len(proc_eps[0]["queries"]) == 2  # proc_math covers all 4 items via 2 buyer CoT queries
+    assert len(proc_eps[1]["queries"]) == 4  # proc_loc queries all 4 employees
+    for k_i in range(2, 6):
+        assert len(proc_eps[k_i]["queries"]) == 3  # codes, rules, flights, meds query all 3 siblings
+
+    # 4. Verify per-query equal weighting, zero-valid-token NaN guard, and adaptive K(M) trainer/inference parity
+    q_logits = torch.zeros(3, 6, 16, requires_grad=True)
+    q_labels = torch.full((3, 6), -100, dtype=torch.long)
+    q_labels[0, 1:5] = 0  # Row 0: 4 answer tokens
+    q_labels[1, 1:2] = 1  # Row 1: 1 answer token (must receive equal 1/2 weight as Row 0!)
+    # Row 2: all -100 (0 valid tokens -> must be safely masked without 0/0 NaN!)
+    row_ce, active_mask, mean_ce = Stage2FOMAMLTrainer._compute_per_query_ce(q_logits, q_labels)
+    assert torch.isfinite(mean_ce) and int(active_mask.sum().item()) == 2
+    assert abs(mean_ce.item() - 0.5 * (row_ce[0].item() + row_ce[1].item())) < 1e-6
+
+    tok = _DummyTokenizer()
+    ds_mq = ParadigmADataset(
+        samples=[proc_eps[1]],  # Q = 4 queries on employee directory
+        tokenizer=tok,
+        max_length=64,
+        support_mode="chunked_clm",
+        chunk_size=8,
+        chunk_stride=6,
+        max_chunks=8,
+    )
+    ep_mq = ds_mq[0]
+    assert ep_mq.query_batch["input_ids"].shape[0] == 4
+    num_c = ep_mq.support_batch["input_ids"].shape[0]
+    expected_k = compute_adaptive_inner_steps(num_c)
+
+    torch.manual_seed(303)
+    base = _TinyCausalLM(vocab_size=256, d_model=32, num_layers=2)
+    mole = MetaMoLEModel(
+        base_model=base,
+        target_modules=["q_proj", "v_proj", "o_proj"],
+        ttt_target_modules=["v_proj", "o_proj"],
+        num_experts=3,
+        rank=4,
+        dyn_rank=32,
+        dyn_activation="relu2",
+        reader_rank=8,
+        reader_scaling=0.5,
+        alpha=0.4,
+        router_temp=0.7,
+        ttt_layer_indices="upper_half",
+    )
+    mole.expand_for_stage2_surgery(freeze_static_experts=True, scratchpad_bias_init=0.56, enable_meta_reader=True)
+
+    trainer = Stage2FOMAMLTrainer(
+        model=mole,
+        episodes=[ep_mq],
+        inner_steps=6,
+        adaptive_inner_steps=True,
+        target_tail_nll=1.80,
+        meta_batch_size=1,
+        total_episodes=1,
+        inner_chunk_batch_size=2,
+    )
+    phi_tr = trainer._execute_inner_loop(ep_mq.support_batch)
+    assert int(trainer._last_inner_stats["total_inner_steps"]) == expected_k
+
+    mole.reset_adapted_params()
+    engine = TTTInferenceEngine(
+        model=mole,
+        tokenizer=tok,
+        inner_steps=6,
+        adaptive_inner_steps=True,
+        target_tail_nll=1.80,
+        chunk_size=8,
+        chunk_stride=6,
+        max_chunks=8,
+        inner_chunk_batch_size=2,
+    )
+    sup_mem = dict(ep_mq.support_batch)
+    sup_mem["is_memory"] = torch.tensor(1.0)
+    phi_in = engine._adapt_parameters(sup_mem)
+    assert int(engine.last_adaptation_stats["total_steps"]) == expected_k
+    for p_t, p_i in zip(phi_tr, phi_in):
+        assert (p_t["B_dyn"].detach() - p_i["B_dyn"]).abs().max().item() < 1e-6
+
+    mole.reset_adapted_params()
+    metrics = trainer.train_episode(ep_mq)
+    assert metrics["num_queries"] == 4.0 and metrics["total_inner_steps"] == float(expected_k)
+    assert torch.isfinite(torch.tensor(metrics["outer_loss"]))
+
+
 if __name__ == "__main__":
     test_chunked_clm_shapes_overlap_and_padding()
     test_niah_benchmark_and_qa_metrics()
@@ -886,4 +1040,5 @@ if __name__ == "__main__":
     test_v3_meta_reader_lossless_surgery_frozen_anchors_and_baseline_isolation()
     test_v4_passage_dedup_step0_bridge_relu2_and_b_dyn_only()
     test_v4_2_floored_relu2_decoupled_reader_ttt_modules_and_step0_frobenius()
-    print("All Paradigm A Chunked CLM + v4.2 tests passed successfully!")
+    test_v4_3_multi_query_adaptive_steps_tail_nll_and_squad_diverse()
+    print("All Paradigm A Chunked CLM + v4.3 tests passed successfully!")

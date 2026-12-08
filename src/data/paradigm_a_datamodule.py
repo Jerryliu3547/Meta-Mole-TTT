@@ -394,79 +394,141 @@ def generate_procedural_memory_episodes(num_episodes: int = 800, seed: int = 42)
     for idx in range(num_episodes):
         kind = idx % 6
         if kind == 0:
-            # 1. Multi-item inventory arithmetic
+            # 1. Multi-item inventory arithmetic: 2 distinct buyer CoT queries covering ALL 4 items/prices
             picked = rng.sample(items_pool, 4)
             prices = [rng.randint(2, 9) for _ in range(4)]
             clauses = [f"{it[0]} cost ${pr} each." for it, pr in zip(picked, prices)]
             premise = "Store inventory and prices: " + " ".join(clauses)
-            qty = rng.choice([3, 5])
-            buyer = rng.choice(buyers_pool)
-            total = qty * prices[0] + prices[1]
-            question = (
-                f"{buyer} bought {qty} {picked[0][0].lower()} and 1 {picked[1][1]}. "
+            b1, b2 = rng.sample(buyers_pool, 2)
+            qty1 = rng.choice([3, 5])
+            qty2 = rng.choice([2, 4])
+            tot1 = qty1 * prices[0] + prices[1]
+            tot2 = qty2 * prices[2] + prices[3]
+            q1 = (
+                f"{b1} bought {qty1} {picked[0][0].lower()} and 1 {picked[1][1]}. "
                 f"How much did he spend in total? Calculate step by step and output the final total as #### <number>"
             )
-            answer = (
-                f"{qty} {picked[0][0].lower()} cost {qty} * ${prices[0]} = ${qty * prices[0]}. "
-                f"1 {picked[1][1]} costs ${prices[1]}. Total = {qty * prices[0]} + {prices[1]} = {total}. #### {total}"
+            a1 = (
+                f"{qty1} {picked[0][0].lower()} cost {qty1} * ${prices[0]} = ${qty1 * prices[0]}. "
+                f"1 {picked[1][1]} costs ${prices[1]}. Total = {qty1 * prices[0]} + {prices[1]} = {tot1}. #### {tot1}"
             )
-            episodes.append({"premise": premise, "question": question, "answer": answer, "task_name": f"proc_math_{idx}"})
+            q2 = (
+                f"{b2} bought {qty2} {picked[2][0].lower()} and 1 {picked[3][1]}. "
+                f"How much did he spend in total? Calculate step by step and output the final total as #### <number>"
+            )
+            a2 = (
+                f"{qty2} {picked[2][0].lower()} cost {qty2} * ${prices[2]} = ${qty2 * prices[2]}. "
+                f"1 {picked[3][1]} costs ${prices[3]}. Total = {qty2 * prices[2]} + {prices[3]} = {tot2}. #### {tot2}"
+            )
+            queries = [{"question": q1, "answer": a1}, {"question": q2, "answer": a2}]
+            episodes.append({
+                "premise": premise,
+                "question": q1,
+                "answer": a1,
+                "queries": queries,
+                "task_name": f"proc_math_{idx}",
+            })
 
         elif kind == 1:
-            # 2. Employee location lookup (exact entity target -> 100% recall signal)
+            # 2. Employee location lookup: query ALL 4 sibling employees against the same B_dyn
             p_names = rng.sample(names_pool, 4)
             p_cities = rng.sample(cities_pool, 4)
             clauses = [f"{n} is stationed in {c}." for n, c in zip(p_names, p_cities)]
             premise = "Employee directory: " + " ".join(clauses)
-            target_i = rng.randint(0, 3)
-            question = f"Which city is {p_names[target_i]} stationed in?"
-            answer = f"{p_cities[target_i]}"
-            episodes.append({"premise": premise, "question": question, "answer": answer, "task_name": f"proc_loc_{idx}"})
+            order = list(range(4))
+            rng.shuffle(order)
+            queries = [
+                {"question": f"Which city is {p_names[i]} stationed in?", "answer": f"{p_cities[i]}"}
+                for i in order
+            ]
+            episodes.append({
+                "premise": premise,
+                "question": queries[0]["question"],
+                "answer": queries[0]["answer"],
+                "queries": queries,
+                "task_name": f"proc_loc_{idx}",
+            })
 
         elif kind == 2:
-            # 3. Project code lookup (exact code target)
+            # 3. Project code lookup: query ALL 3 sibling projects
             p_projs = rng.sample(projects_pool, 3)
             p_codes = [str(rng.randint(1100, 9899)) for _ in range(3)]
             clauses = [f"Project {pr} has code {cd}." for pr, cd in zip(p_projs, p_codes)]
             premise = "Mission code words: " + " ".join(clauses)
-            target_i = rng.randint(0, 2)
-            question = f"What is the code for Project {p_projs[target_i]}? Output only the number."
-            answer = f"{p_codes[target_i]}"
-            episodes.append({"premise": premise, "question": question, "answer": answer, "task_name": f"proc_code_{idx}"})
+            order = list(range(3))
+            rng.shuffle(order)
+            queries = [
+                {"question": f"What is the code for Project {p_projs[i]}? Output only the number.", "answer": f"{p_codes[i]}"}
+                for i in order
+            ]
+            episodes.append({
+                "premise": premise,
+                "question": queries[0]["question"],
+                "answer": queries[0]["answer"],
+                "queries": queries,
+                "task_name": f"proc_code_{idx}",
+            })
 
         elif kind == 3:
-            # 4. Guard rules lookup (exact color entity target)
+            # 4. Guard rules lookup: query ALL 3 sibling roles
             p_roles = rng.sample(roles_pool, 3)
             p_colors = rng.sample(colors_pool, 3)
             clauses = [f"All {rl} must wear {cl} armor." for rl, cl in zip(p_roles, p_colors)]
             premise = "Rules of the royal guard: " + " ".join(clauses)
-            target_i = rng.randint(0, 2)
-            question = f"What color armor do {p_roles[target_i]} wear?"
-            answer = f"{p_colors[target_i]}"
-            episodes.append({"premise": premise, "question": question, "answer": answer, "task_name": f"proc_rule_{idx}"})
+            order = list(range(3))
+            rng.shuffle(order)
+            queries = [
+                {"question": f"What color armor do {p_roles[i]} wear?", "answer": f"{p_colors[i]}"}
+                for i in order
+            ]
+            episodes.append({
+                "premise": premise,
+                "question": queries[0]["question"],
+                "answer": queries[0]["answer"],
+                "queries": queries,
+                "task_name": f"proc_rule_{idx}",
+            })
 
         elif kind == 4:
-            # 5. Flight schedule lookup (exact departure time target)
+            # 5. Flight schedule lookup: query ALL 3 sibling flights
             p_flights = rng.sample(flights_pool, 3)
             p_cities = rng.sample(cities_pool, 3)
             p_times = rng.sample(times_pool, 3)
             clauses = [f"Flight {fl} departs to {ct} at {tm}." for fl, ct, tm in zip(p_flights, p_cities, p_times)]
             premise = "Flight schedule: " + " ".join(clauses)
-            target_i = rng.randint(0, 2)
-            question = f"What time does Flight {p_flights[target_i]} depart?"
-            answer = f"{p_times[target_i]}"
-            episodes.append({"premise": premise, "question": question, "answer": answer, "task_name": f"proc_flight_{idx}"})
+            order = list(range(3))
+            rng.shuffle(order)
+            queries = [
+                {"question": f"What time does Flight {p_flights[i]} depart?", "answer": f"{p_times[i]}"}
+                for i in order
+            ]
+            episodes.append({
+                "premise": premise,
+                "question": queries[0]["question"],
+                "answer": queries[0]["answer"],
+                "queries": queries,
+                "task_name": f"proc_flight_{idx}",
+            })
 
         else:
-            # 6. Medical allergy lookup (exact medication entity target)
+            # 6. Medical allergy lookup: query ALL 3 sibling patients
             p_names = rng.sample(names_pool, 3)
             p_meds = rng.sample(meds_pool, 3)
             clauses = [f"Patient {nm} has allergy to {md}." for nm, md in zip(p_names, p_meds)]
             premise = "Medical records: " + " ".join(clauses)
-            target_i = rng.randint(0, 2)
-            question = f"What medication is Patient {p_names[target_i]} allergic to?"
-            answer = f"{p_meds[target_i]}"
-            episodes.append({"premise": premise, "question": question, "answer": answer, "task_name": f"proc_med_{idx}"})
+            order = list(range(3))
+            rng.shuffle(order)
+            queries = [
+                {"question": f"What medication is Patient {p_names[i]} allergic to?", "answer": f"{p_meds[i]}"}
+                for i in order
+            ]
+            episodes.append({
+                "premise": premise,
+                "question": queries[0]["question"],
+                "answer": queries[0]["answer"],
+                "queries": queries,
+                "task_name": f"proc_med_{idx}",
+            })
 
     return episodes
 
@@ -518,28 +580,35 @@ class ParadigmADataset(Dataset):
             max_chunks=self.max_chunks,
         )
 
-        # 2. Query batch: Isolated Question (WITHOUT premise in prompt) + anti-refusal system header
-        formatted_q = format_concise_query(question)
-        q_prompt = (
-            f"<|im_start|>system\n{MEMORY_RECALL_SYSTEM_PROMPT}<|im_end|>\n"
-            f"<|im_start|>user\n{formatted_q}<|im_end|>\n<|im_start|>assistant\n"
-        )
-        q_full = q_prompt + f"{answer}<|im_end|>"
+        # 2. Query batch: 1 or Q isolated questions (WITHOUT premise in prompt) + anti-refusal system header
+        raw_queries = item.get("queries") or [{"question": question, "answer": answer}]
+        q_rows: List[Dict[str, torch.Tensor]] = []
+        for q_entry in raw_queries:
+            q_text = q_entry["question"]
+            a_text = q_entry["answer"]
+            formatted_q = format_concise_query(q_text)
+            q_prompt = (
+                f"<|im_start|>system\n{MEMORY_RECALL_SYSTEM_PROMPT}<|im_end|>\n"
+                f"<|im_start|>user\n{formatted_q}<|im_end|>\n<|im_start|>assistant\n"
+            )
+            q_full = q_prompt + f"{a_text}<|im_end|>"
 
-        q_p_ids = self.tokenizer.encode(q_prompt, add_special_tokens=False)
-        q_f_ids = self.tokenizer.encode(q_full, add_special_tokens=False)[: self.max_length]
+            q_p_ids = self.tokenizer.encode(q_prompt, add_special_tokens=False)
+            q_f_ids = self.tokenizer.encode(q_full, add_special_tokens=False)[: self.max_length]
 
-        q_input_ids = torch.tensor(q_f_ids, dtype=torch.long)
-        q_mask = torch.ones_like(q_input_ids)
-        q_labels = q_input_ids.clone()
-        # Mask prompt tokens so loss is strictly on target answer
-        q_labels[: min(len(q_p_ids), len(q_input_ids))] = -100
+            q_input_ids = torch.tensor(q_f_ids, dtype=torch.long)
+            q_mask = torch.ones_like(q_input_ids)
+            q_labels = q_input_ids.clone()
+            # Mask prompt tokens so loss is strictly on target answer
+            q_labels[: min(len(q_p_ids), len(q_input_ids))] = -100
+            q_rows.append({
+                "input_ids": q_input_ids,
+                "attention_mask": q_mask,
+                "labels": q_labels,
+            })
 
-        query_batch = {
-            "input_ids": q_input_ids.unsqueeze(0),
-            "attention_mask": q_mask.unsqueeze(0),
-            "labels": q_labels.unsqueeze(0),
-        }
+        pad_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
+        query_batch = pad_collate_fn(q_rows, pad_token_id=pad_id)
 
         return ParadigmAEpisode(
             support_batch=support_batch,
@@ -575,18 +644,21 @@ def _load_hf_reading_qa_samples(
     max_samples: int,
     seed: int = 42,
     raw_override=None,
-) -> List[Dict[str, str]]:
+    max_queries_per_passage: int = 4,
+) -> List[Dict[str, Any]]:
     """
     Loads real reading-comprehension / multi-hop QA episodes from Hugging Face.
-    Deterministically shuffles rows and deduplicates by passage prefix on Pass 1
-    so Stage 2 sees 1 question per unique article across diverse topics.
+    For SQuAD, groups questions by unique passage via fast columnar scanning and samples up to
+    `max_queries_per_passage` distinct human questions per article so Stage 2 supervises multi-entity
+    recall against a single compiled `B_dyn`.
     """
-    out: List[Dict[str, str]] = []
-    overflow: List[Dict[str, str]] = []
+    out: List[Dict[str, Any]] = []
+    overflow: List[Dict[str, Any]] = []
     seen_premises: set = set()
     key = dataset_key.lower()
+    q_cap = max(1, int(max_queries_per_passage))
 
-    def _record_item(item: Dict[str, str]) -> bool:
+    def _record_item(item: Dict[str, Any]) -> bool:
         sig = " ".join(item["premise"].split())[:300].lower()
         if sig not in seen_premises:
             seen_premises.add(sig)
@@ -616,6 +688,7 @@ def _load_hf_reading_qa_samples(
                     "premise": premise,
                     "question": question,
                     "answer": answer,
+                    "queries": [{"question": question, "answer": answer}],
                     "task_name": f"hotpotqa_train_{idx}",
                 }):
                     break
@@ -625,19 +698,65 @@ def _load_hf_reading_qa_samples(
             raw = load_dataset("rajpurkar/squad", split="train")
         else:
             raw = raw_override
-        for idx, row in enumerate(_iter_shuffled_rows(raw, seed=seed)):
-            premise = (row.get("context") or "").strip()
-            question = (row.get("question") or "").strip()
-            ans_texts = row.get("answers", {}).get("text", [])
+
+        # Fast Arrow columnar access when available (<0.2s over 87,599 rows)
+        if hasattr(raw, "column_names") and all(c in raw.column_names for c in ("context", "question", "answers")):
+            contexts_col = raw["context"]
+            questions_col = raw["question"]
+            answers_col = raw["answers"]
+            row_iter = zip(contexts_col, questions_col, answers_col)
+        else:
+            row_iter = (
+                (r.get("context"), r.get("question"), r.get("answers"))
+                for r in raw
+            )
+
+        grouped: Dict[str, Dict[str, Any]] = {}
+        for ctx_raw, q_raw, ans_raw in row_iter:
+            premise = (ctx_raw or "").strip()
+            question = (q_raw or "").strip()
+            ans_texts = (ans_raw or {}).get("text", [])
             answer = ans_texts[0].strip() if ans_texts else ""
-            if premise and question and answer:
-                if _record_item({
-                    "premise": premise,
-                    "question": question,
-                    "answer": answer,
-                    "task_name": f"squad_train_{idx}",
-                }):
-                    break
+            if not (premise and question and answer):
+                continue
+            sig = " ".join(premise.split())[:300].lower()
+            q_sig = " ".join(question.lower().split())
+            if sig not in grouped:
+                grouped[sig] = {"premise": premise, "q_seen": set(), "queries": []}
+            grp = grouped[sig]
+            if q_sig not in grp["q_seen"]:
+                grp["q_seen"].add(q_sig)
+                grp["queries"].append({"question": question, "answer": answer})
+
+        rng = random.Random(seed)
+        passage_groups = list(grouped.values())
+        rng.shuffle(passage_groups)
+
+        for p_idx, grp in enumerate(passage_groups):
+            q_all = list(grp["queries"])
+            rng.shuffle(q_all)
+            primary_qs = q_all[:q_cap]
+            out.append({
+                "premise": grp["premise"],
+                "question": primary_qs[0]["question"],
+                "answer": primary_qs[0]["answer"],
+                "queries": primary_qs,
+                "task_name": f"squad_train_{p_idx}",
+            })
+            if len(q_all) > q_cap and len(overflow) < max_samples:
+                for start in range(q_cap, len(q_all), q_cap):
+                    if len(overflow) >= max_samples:
+                        break
+                    extra_qs = q_all[start : start + q_cap]
+                    overflow.append({
+                        "premise": grp["premise"],
+                        "question": extra_qs[0]["question"],
+                        "answer": extra_qs[0]["answer"],
+                        "queries": extra_qs,
+                        "task_name": f"squad_train_{p_idx}_extra_{start}",
+                    })
+            if len(out) >= max_samples:
+                break
     else:
         if raw_override is None:
             from datasets import load_dataset
@@ -655,6 +774,7 @@ def _load_hf_reading_qa_samples(
                         "premise": premise,
                         "question": question,
                         "answer": answer,
+                        "queries": [{"question": question, "answer": answer}],
                         "task_name": f"context_qa_{idx}",
                     }):
                         break
@@ -712,6 +832,7 @@ def create_paradigm_a_episodic_loader(
     chunk_stride: int = 192,
     max_chunks: int = 16,
     haystack_tokens: int = 512,
+    max_queries_per_passage: int = 4,
 ) -> List[ParadigmAEpisode]:
     """
     Creates episodes for Paradigm A meta-training.
@@ -732,10 +853,16 @@ def create_paradigm_a_episodic_loader(
     elif ds_spec.lower() == "mixed":
         for key, quota in [("hotpotqa", num_episodes // 2), ("squad", num_episodes // 3)]:
             try:
-                loaded = _load_hf_reading_qa_samples(key, max_samples=max(1, quota))
+                loaded = _load_hf_reading_qa_samples(
+                    key, max_samples=max(1, quota), max_queries_per_passage=max_queries_per_passage
+                )
                 uniq_p = len({" ".join(x["premise"].split())[:300].lower() for x in loaded})
+                tot_q = sum(len(x.get("queries") or [1]) for x in loaded)
                 samples.extend(loaded)
-                print(f"[Paradigm A Data] Loaded {len(loaded)} real QA episodes ({uniq_p} unique passages) from {key}.")
+                print(
+                    f"[Paradigm A Data] Loaded {len(loaded)} real QA episodes "
+                    f"({uniq_p} unique passages, {tot_q} queries) from {key}."
+                )
             except Exception as e:
                 print(f"[Paradigm A Data] Note: Skipping {key} ({e}).")
         remaining = max(num_episodes // 4, num_episodes - len(samples))
@@ -743,10 +870,16 @@ def create_paradigm_a_episodic_loader(
         samples.extend(_wrap_with_distractors(proc, haystack_tokens=haystack_tokens) if support_mode == "chunked_clm" else proc)
     elif ds_spec.lower() != "synthetic":
         try:
-            loaded = _load_hf_reading_qa_samples(ds_spec, max_samples=num_episodes)
+            loaded = _load_hf_reading_qa_samples(
+                ds_spec, max_samples=num_episodes, max_queries_per_passage=max_queries_per_passage
+            )
             uniq_p = len({" ".join(x["premise"].split())[:300].lower() for x in loaded})
+            tot_q = sum(len(x.get("queries") or [1]) for x in loaded)
             samples.extend(loaded)
-            print(f"[Paradigm A Data] Loaded {len(loaded)} QA episodes ({uniq_p} unique passages) from {ds_spec}.")
+            print(
+                f"[Paradigm A Data] Loaded {len(loaded)} QA episodes "
+                f"({uniq_p} unique passages, {tot_q} queries) from {ds_spec}."
+            )
         except Exception as e:
             print(f"[Paradigm A Data] Note: Falling back to distractor-padded procedural corpus ({e}).")
         if len(samples) < num_episodes:

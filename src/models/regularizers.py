@@ -9,6 +9,7 @@ Includes:
   - Expert utilization entropy for collapse monitoring
 """
 
+import math
 from typing import Optional
 
 import torch
@@ -193,3 +194,59 @@ def compute_surprise_weighted_clm_loss(
         raw_w = torch.clamp(valid_nll / mean_nll, min=min_weight, max=max_weight)
         weights = raw_w / raw_w.mean().clamp(min=1e-6)
     return (valid_nll * weights).mean()
+
+
+def compute_adaptive_inner_steps(
+    num_chunks: int,
+    scale: float = 3.5,
+    min_steps: int = 3,
+    max_steps: int = 14,
+) -> int:
+    """
+    Chunk-adaptive write depth K(M) = clamp(round(scale * sqrt(M)), min_steps, max_steps).
+    Under unit-Frobenius step normalization across M accumulated chunks, scaling steps by sqrt(M)
+    equalizes per-chunk write energy from 1-chunk passages (K=4) to long chapters (K=14).
+    """
+    m = max(1, int(num_chunks))
+    raw_k = int(float(scale) * math.sqrt(m) + 0.5)
+    return max(int(min_steps), min(int(max_steps), raw_k))
+
+
+@torch.no_grad()
+def compute_contextual_tail_nll(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    tail_frac: float = 0.10,
+    skip_prefix: int = 4,
+    min_tail_tokens: int = 8,
+) -> float:
+    """
+    Computes the mean NLL of the top `tail_frac` (default 10%) most surprising contextualized tokens
+    in a chunk mini-batch, skipping the first `skip_prefix` cold-start boundary positions of each
+    chunk (when valid chunk length > 16) so irreducible 1-3 word prefix entropy never masks saturation.
+    """
+    shift_logits = logits[..., :-1, :].contiguous()
+    shift_labels = labels[..., 1:].contiguous()
+    bsz, seq_len, vocab_sz = shift_logits.shape
+    per_tok_nll = F.cross_entropy(
+        shift_logits.view(-1, vocab_sz),
+        shift_labels.view(-1),
+        ignore_index=-100,
+        reduction="none",
+    ).view(bsz, seq_len)
+
+    pooled = []
+    for b in range(bsz):
+        row_valid = shift_labels[b] != -100
+        row_nll = per_tok_nll[b][row_valid]
+        if row_nll.numel() > 16 and skip_prefix > 0:
+            row_nll = row_nll[skip_prefix:]
+        if row_nll.numel() > 0:
+            pooled.append(row_nll)
+
+    if not pooled:
+        return 0.0
+    all_nll = torch.cat(pooled, dim=0)
+    k = min(all_nll.numel(), max(int(min_tail_tokens), int(math.ceil(tail_frac * all_nll.numel()))))
+    top_vals, _ = torch.topk(all_nll, k=k)
+    return float(top_vals.mean().item())

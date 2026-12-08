@@ -186,6 +186,7 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
     max_chunks = int(s2_cfg.get("max_chunks", 16))
     inner_chunk_bs = int(s2_cfg.get("inner_chunk_batch_size", 2))
     haystack_tokens = int(s2_cfg.get("haystack_tokens", 512))
+    max_queries_per_passage = int(s2_cfg.get("max_queries_per_passage", 4))
 
     episodes = create_paradigm_a_episodic_loader(
         tokenizer=tokenizer,
@@ -197,6 +198,7 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
         chunk_stride=chunk_stride,
         max_chunks=max_chunks,
         haystack_tokens=haystack_tokens,
+        max_queries_per_passage=max_queries_per_passage,
     )
 
     trainer = Stage2FOMAMLTrainer(
@@ -221,6 +223,9 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
         write_bridge_mode=write_bridge_mode,
         inner_weight_decay=float(s2_cfg.get("inner_weight_decay", 0.02)),
         target_inner_ce=float(s2_cfg.get("target_inner_ce", 0.40)),
+        target_tail_nll=float(s2_cfg.get("target_tail_nll", 1.80)),
+        adaptive_inner_steps=bool(s2_cfg.get("adaptive_inner_steps", False)),
+        adaptive_step_scale=float(s2_cfg.get("adaptive_step_scale", 3.5)),
         logging_episodes=s2_cfg.get("logging_episodes", 20),
         save_episodes=s2_cfg.get("save_episodes", 100),
         output_dir=s2_cfg.get("output_dir", "checkpoints/paradigm_a/stage2"),
@@ -283,6 +288,9 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
         adapt_only_b_dyn=adapt_only_b_dyn,
         inner_weight_decay=float(inf_cfg.get("inner_weight_decay", 0.02)),
         target_inner_ce=float(inf_cfg.get("target_inner_ce", 0.40)),
+        target_tail_nll=float(inf_cfg.get("target_tail_nll", 1.80)),
+        adaptive_inner_steps=bool(inf_cfg.get("adaptive_inner_steps", False)),
+        adaptive_step_scale=float(inf_cfg.get("adaptive_step_scale", 3.5)),
         use_memory_eta_floor=bool(inf_cfg.get("use_memory_eta_floor", False)),
         device=device,
     )
@@ -372,6 +380,7 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
 
         clm_str = (
             f"CLM={adapt_stats.get('inner_ce_start', 0.0):.2f}->{adapt_stats.get('inner_ce_end', 0.0):.2f} "
+            f"K={int(adapt_stats.get('total_steps', 0))} "
             f"g_dyn={adapt_stats.get('mean_gate_dyn', 0.0):.2f}"
         )
         print(f"  [1. Base (Zero Context)]         F1={m_bz['f1']:.2f} Sub={int(m_bz['substring'])} | {base_zero_out[:65]}")
@@ -541,7 +550,7 @@ def main():
         "--suite",
         type=str,
         default=None,
-        choices=["sample", "niah", "squad", "hotpotqa", "quality"],
+        choices=["sample", "niah", "squad", "squad_diverse", "hotpotqa", "quality"],
         help="Override Paradigm A evaluation suite",
     )
     parser.add_argument("--num-samples", type=int, default=None, help="Override number of eval samples")
@@ -571,6 +580,8 @@ def main():
     if args.inner_steps is not None:
         cfg["stage2"]["inner_steps"] = args.inner_steps
         cfg["inference"]["inner_steps"] = args.inner_steps
+        cfg["stage2"]["adaptive_inner_steps"] = False
+        cfg["inference"]["adaptive_inner_steps"] = False
     if args.inner_opt is not None:
         cfg["stage2"]["inner_opt"] = args.inner_opt
         cfg["inference"]["inner_opt"] = args.inner_opt
