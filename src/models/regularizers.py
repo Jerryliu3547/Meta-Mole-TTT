@@ -250,3 +250,49 @@ def compute_contextual_tail_nll(
     k = min(all_nll.numel(), max(int(min_tail_tokens), int(math.ceil(tail_frac * all_nll.numel()))))
     top_vals, _ = torch.topk(all_nll, k=k)
     return float(top_vals.mean().item())
+
+
+@torch.no_grad()
+def newton_schulz_orthogonalize(
+    mat: torch.Tensor,
+    ns_steps: int = 5,
+    col_rms_floor: float = 0.15,
+) -> torch.Tensor:
+    """
+    Muon-style quintic Newton-Schulz spectral orthogonalization for fast-weight updates M [d_out, r_dyn].
+    1. Smoothly damps near-empty sparse ReLU2 columns below `col_rms_floor * mean_col_norm` so dead-slot
+       noise is not amplified to singular value 1.
+    2. Runs `ns_steps=5` quintic iterations (a=3.4445, b=-4.7750, c=2.0315) in float32 using the compact
+       <= 64x64 Gram matrix, equalizing rare single-mention facts with repeated dominant entities.
+    3. Post-normalizes to unit Frobenius norm 1.0 so per-layer `softplus(raw_eta_B_dyn)` remains scale-exact.
+    """
+    orig_dtype = mat.dtype
+    m_fp32 = mat.detach().float()
+    if col_rms_floor > 0.0 and m_fp32.ndim == 2:
+        col_norms = torch.norm(m_fp32, p=2, dim=0, keepdim=True)  # [1, r_dyn]
+        mean_col_norm = col_norms.mean()
+        if mean_col_norm > 1e-12:
+            col_gate = torch.clamp(col_norms / (col_rms_floor * mean_col_norm), min=0.0, max=1.0)
+            m_fp32 = m_fp32 * col_gate
+
+    frob = torch.norm(m_fp32, p="fro")
+    if frob < 1e-12:
+        return torch.zeros_like(mat)
+
+    x = m_fp32 / (frob + 1e-6)
+    transposed = x.shape[0] < x.shape[1]
+    if transposed:
+        x = x.t()
+
+    a, b, c = 3.4445, -4.7750, 2.0315
+    for _ in range(int(ns_steps)):
+        gram = x.t() @ x
+        x = a * x + x @ (b * gram + c * (gram @ gram))
+
+    if transposed:
+        x = x.t()
+
+    out_norm = torch.norm(x, p="fro")
+    if out_norm < 1e-12:
+        return torch.zeros_like(mat)
+    return (x / (out_norm + 1e-6)).to(orig_dtype)

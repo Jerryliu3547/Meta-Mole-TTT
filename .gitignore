@@ -31,3 +31,6 @@ ENV/
 .idea/
 .vscode/
 *.swp
+
+#log files
+*.log

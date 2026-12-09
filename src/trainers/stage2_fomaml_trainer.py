@@ -23,6 +23,7 @@ from ..models.regularizers import (
     compute_dynamic_orthogonality_loss,
     compute_kl_trust_region_loss,
     compute_surprise_weighted_clm_loss,
+    newton_schulz_orthogonalize,
 )
 
 
@@ -62,6 +63,9 @@ class Stage2FOMAMLTrainer:
         gamma_kl: float = 0.1,
         gamma_ortho: float = 0.05,
         lambda_kl: float = 0.1,
+        lambda_cd: float = 0.0,
+        cd_temp: float = 1.5,
+        cd_top_k: int = 32,
         meta_batch_size: int = 2,
         total_episodes: int = 1000,
         inner_chunk_batch_size: int = 2,
@@ -89,6 +93,9 @@ class Stage2FOMAMLTrainer:
         self.gamma_kl = gamma_kl
         self.gamma_ortho = gamma_ortho
         self.lambda_kl = lambda_kl
+        self.lambda_cd = float(lambda_cd)
+        self.cd_temp = float(cd_temp)
+        self.cd_top_k = max(1, int(cd_top_k))
         self.meta_batch_size = meta_batch_size
         self.total_episodes = total_episodes
         self.inner_chunk_batch_size = max(1, int(inner_chunk_batch_size))
@@ -96,8 +103,8 @@ class Stage2FOMAMLTrainer:
         if self.maml_mode not in ("fomaml", "full"):
             raise ValueError(f"Unsupported maml_mode='{maml_mode}'. Choose 'fomaml' or 'full'.")
         self.inner_opt = (inner_opt or "adam").strip().lower()
-        if self.inner_opt not in ("adam", "sgd"):
-            raise ValueError(f"Unsupported inner_opt='{inner_opt}'. Choose 'adam' or 'sgd'.")
+        if self.inner_opt not in ("muon", "adam", "sgd"):
+            raise ValueError(f"Unsupported inner_opt='{inner_opt}'. Choose 'muon', 'adam', or 'sgd'.")
         self.accum_chunks = bool(accum_chunks)
         self.surprise_weighting = bool(surprise_weighting)
         self.adapt_only_b_dyn = bool(adapt_only_b_dyn)
@@ -345,7 +352,20 @@ class Stage2FOMAMLTrainer:
                     m_prev = m_b[t_i]
                     v_prev = v_b[t_i]
 
-                    if self.inner_opt == "adam":
+                    if self.inner_opt == "muon":
+                        g_det = g_curr.detach()
+                        g_in = g_curr if retain_step_graph else g_det
+                        m_next = beta1 * m_prev + (1.0 - beta1) * g_in
+                        m_hat = m_next / (1.0 - (beta1 ** (step_t + 1)))
+                        muon_dir = newton_schulz_orthogonalize(m_hat.detach(), ns_steps=5, col_rms_floor=0.15)
+                        if retain_step_graph:
+                            # Straight-Through Muon: exact orthogonalized forward write, clean positive-definite backward
+                            steep_dir = m_hat / (torch.norm(m_hat.detach(), p="fro") + 1e-6)
+                            step_dir = steep_dir + (muon_dir - steep_dir).detach()
+                        else:
+                            step_dir = muon_dir
+                        m_b[t_i] = m_next if is_full_maml else m_next.detach()
+                    elif self.inner_opt == "adam":
                         g_det = g_curr.detach()
                         g_in = g_curr if retain_step_graph else g_det
                         m_next = beta1 * m_prev + (1.0 - beta1) * g_in
@@ -656,8 +676,64 @@ class Stage2FOMAMLTrainer:
             mean_ce = logits.sum() * 0.0
         return row_ce, active_rows, mean_ce
 
+    @torch.no_grad()
+    def _extract_teacher_top_k(
+        self,
+        teacher_batch: Dict[str, torch.Tensor],
+    ) -> List[Optional[Tuple[float, torch.Tensor, torch.Tensor]]]:
+        """
+        Pre-computes pure frozen Full-Context Base-Model teacher Top-K answer logits & gold CE
+        under FlashAttention `torch.no_grad()` BEFORE `_execute_inner_loop` allocates its Step-0 graph.
+        Returns one `(teacher_gold_ce, topk_logits [L_ans, K], topk_indices [L_ans, K])` tuple per query,
+        leaving 0 bytes of full-vocab teacher activation/logit memory alive during inner/outer backward.
+        """
+        orig_state = [(l.scaling, l.dyn_scaling, l.reader_enabled) for l in self.model.mole_layers]
+        self.model.reset_adapted_params()
+        for l in self.model.mole_layers:
+            l.scaling = 0.0
+            l.dyn_scaling = 0.0
+            l.reader_enabled = False
+
+        t_input_ids = teacher_batch["input_ids"]
+        t_mask = teacher_batch["attention_mask"]
+        t_labels = teacher_batch["labels"]
+        q_count = t_input_ids.shape[0]
+        extracted: List[Optional[Tuple[float, torch.Tensor, torch.Tensor]]] = []
+
+        try:
+            for q in range(q_count):
+                row_len = max(2, int(t_mask[q].sum().item()))
+                ids_q = t_input_ids[q : q + 1, :row_len].to(self.device)
+                shift_lbl_q = t_labels[q, 1:row_len].to(self.device)
+                valid_pos = shift_lbl_q != -100
+                if not valid_pos.any():
+                    extracted.append(None)
+                    continue
+
+                t_out = self.model(input_ids=ids_q)
+                ans_logits = t_out.logits[0, :-1, :][valid_pos].float()
+                gold_ids = shift_lbl_q[valid_pos]
+                t_ce = float(F.cross_entropy(ans_logits, gold_ids, reduction="mean").item())
+                k_eff = min(self.cd_top_k, ans_logits.shape[-1])
+                top_vals, top_idx = torch.topk(ans_logits, k=k_eff, dim=-1)
+                extracted.append((t_ce, top_vals.detach(), top_idx.detach()))
+                del t_out, ans_logits
+        finally:
+            for l, (sc, dsc, r_en) in zip(self.model.mole_layers, orig_state):
+                l.scaling = sc
+                l.dyn_scaling = dsc
+                l.reader_enabled = r_en
+
+        return extracted
+
     def train_episode(self, episode: EpisodicTaskBatch) -> Dict[str, float]:
-        """Runs inner adaptation on support set, then computes multi-query outer loss on query set."""
+        """Runs optional zero-VRAM teacher extraction, inner adaptation, and multi-query outer loss."""
+        # 0. Pre-extract Full-Context Base Teacher Top-K targets before inner-loop graph allocation (0 extra PeakVRAM)
+        teacher_targets: Optional[List[Optional[Tuple[float, torch.Tensor, torch.Tensor]]]] = None
+        t_batch = getattr(episode, "teacher_batch", None)
+        if self.lambda_cd > 0.0 and t_batch is not None:
+            teacher_targets = self._extract_teacher_top_k(t_batch)
+
         # 1. Inner loop adaptation
         phi_k = self._execute_inner_loop(episode.support_batch)
 
@@ -700,6 +776,42 @@ class Stage2FOMAMLTrainer:
                     )
                 outer_kl_mean = outer_kl / max(1, len(q_out.router_gates_list))
 
+            # Top-32 Confidence-Gated Context Distillation against Full-Context Teacher
+            outer_cd = torch.tensor(0.0, device=self.device)
+            cd_weights_used: List[float] = []
+            if teacher_targets is not None:
+                q_shift_logits = q_out.logits[:, :-1, :]
+                q_shift_labels = q_labels[:, 1:]
+                T = self.cd_temp
+                cd_query_terms: List[torch.Tensor] = []
+                num_valid_cd_q = 0
+                for q_i, t_entry in enumerate(teacher_targets):
+                    if t_entry is None or q_i >= q_shift_logits.shape[0]:
+                        continue
+                    t_ce_val, top_vals_t, top_idx_t = t_entry
+                    s_valid = q_shift_labels[q_i] != -100
+                    if not s_valid.any():
+                        continue
+                    s_ans_logits = q_shift_logits[q_i][s_valid]
+                    n_tok = min(s_ans_logits.shape[0], top_vals_t.shape[0])
+                    if n_tok <= 0:
+                        continue
+                    num_valid_cd_q += 1
+                    # Gold-answer CE gate: w=1 when teacher p_gold >= 61% (CE<=0.5), w=0 when CE>=2.0 or worse than ref
+                    w_acc = max(0.0, min(1.0, (2.0 - t_ce_val) / 1.5))
+                    ref_q_val = float(ref_row_ce[q_i].detach().item())
+                    w_q = w_acc if (t_ce_val <= ref_q_val + 0.25) else 0.0
+                    cd_weights_used.append(w_q)
+                    if w_q > 0.0:
+                        p_t = torch.softmax(top_vals_t[:n_tok] / T, dim=-1)
+                        # Full-vocabulary log_softmax on answer tokens before gathering Top-K teacher indices
+                        log_p_s_full = F.log_softmax(s_ans_logits[:n_tok].float() / T, dim=-1)
+                        log_p_s = log_p_s_full.gather(-1, top_idx_t[:n_tok])
+                        tok_kl = (p_t * (torch.log(p_t.clamp(min=1e-8)) - log_p_s)).sum(dim=-1)
+                        cd_query_terms.append(w_q * (T * T) * tok_kl.mean())
+                if cd_query_terms and num_valid_cd_q > 0:
+                    outer_cd = torch.stack(cd_query_terms).sum() / float(num_valid_cd_q)
+
             # Outer dynamic-static subspace orthogonality (active when A_dyn is frozen in inner loop)
             outer_ortho = torch.tensor(0.0, device=self.device)
             if self.adapt_only_b_dyn and self.gamma_ortho > 0.0:
@@ -719,6 +831,7 @@ class Stage2FOMAMLTrainer:
 
             outer_loss = (
                 outer_ce
+                + (self.lambda_cd * outer_cd)
                 + 0.25 * margin_loss
                 + self.lambda_kl * outer_kl_mean
                 + self.gamma_ortho * outer_ortho
@@ -733,6 +846,8 @@ class Stage2FOMAMLTrainer:
         return {
             "outer_ce": outer_ce.item(),
             "ref_ce": ref_ce.item(),
+            "outer_cd": float(outer_cd.detach().item()),
+            "mean_cd_weight": sum(cd_weights_used) / max(1, len(cd_weights_used)),
             "outer_kl": outer_kl_mean.item(),
             "outer_ortho": outer_ortho.item(),
             "outer_loss": outer_loss.item(),
@@ -751,6 +866,7 @@ class Stage2FOMAMLTrainer:
         start_time = time.time()
         running_ce = 0.0
         running_ref_ce = 0.0
+        running_cd = 0.0
         running_kl = 0.0
         running_loss = 0.0
         running_in_start = 0.0
@@ -762,7 +878,8 @@ class Stage2FOMAMLTrainer:
 
         print(
             f"[Stage 2 Trainer] Starting {self.maml_mode.upper()} meta-training "
-            f"(bridge={self.write_bridge_mode}, only_B_dyn={self.adapt_only_b_dyn}) "
+            f"(inner_opt={self.inner_opt}, bridge={self.write_bridge_mode}, "
+            f"only_B_dyn={self.adapt_only_b_dyn}, lambda_cd={self.lambda_cd}) "
             f"for {num_episodes} episodes (inner_chunk_bs={self.inner_chunk_batch_size})..."
         )
 
@@ -772,6 +889,7 @@ class Stage2FOMAMLTrainer:
 
             running_ce += metrics["outer_ce"]
             running_ref_ce += metrics.get("ref_ce", metrics["outer_ce"])
+            running_cd += metrics.get("outer_cd", 0.0)
             running_kl += metrics["outer_kl"]
             running_loss += metrics["outer_loss"]
             running_in_start += metrics.get("inner_ce_start", 0.0)
@@ -789,6 +907,7 @@ class Stage2FOMAMLTrainer:
                 denom = self.logging_episodes if (ep_idx % self.logging_episodes == 0) else (ep_idx % self.logging_episodes)
                 avg_ce = running_ce / denom
                 avg_ref_ce = running_ref_ce / denom
+                avg_cd = running_cd / denom
                 avg_kl = running_kl / denom
                 avg_loss = running_loss / denom
                 avg_in_start = running_in_start / denom
@@ -807,10 +926,11 @@ class Stage2FOMAMLTrainer:
                     if l.use_meta_reader
                 ]
                 rdr_str = f" | RdrNorm: {sum(rdr_norms)/len(rdr_norms):.3f}" if rdr_norms else ""
+                cd_str = f" | CD: {avg_cd:.3f}" if self.lambda_cd > 0.0 else ""
 
                 print(
                     f"Episode [{ep_idx:4d}/{num_episodes:4d}] ({self.maml_mode}) | "
-                    f"Outer CE: {avg_ce:.4f} (Ref: {avg_ref_ce:.4f}, Gain: {mem_gain:+.4f}) | "
+                    f"Outer CE: {avg_ce:.4f} (Ref: {avg_ref_ce:.4f}, Gain: {mem_gain:+.4f}){cd_str} | "
                     f"InCLM: {avg_in_start:.2f}->{avg_in_end:.2f} | "
                     f"g_dyn: {avg_gate_dyn:.3f}{rdr_str} | "
                     f"KL: {avg_kl:.4f}{vram_str} | "
@@ -819,6 +939,7 @@ class Stage2FOMAMLTrainer:
 
                 running_ce = 0.0
                 running_ref_ce = 0.0
+                running_cd = 0.0
                 running_kl = 0.0
                 running_loss = 0.0
                 running_in_start = 0.0

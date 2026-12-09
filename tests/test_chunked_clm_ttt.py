@@ -28,6 +28,7 @@ from src.models.regularizers import (
     compute_adaptive_inner_steps,
     compute_contextual_tail_nll,
     compute_surprise_weighted_clm_loss,
+    newton_schulz_orthogonalize,
 )
 from src.trainers.stage2_fomaml_trainer import Stage2FOMAMLTrainer
 from src.trainers.ttt_inference_engine import TTTInferenceEngine
@@ -1030,6 +1031,209 @@ def test_v4_3_multi_query_adaptive_steps_tail_nll_and_squad_diverse():
     assert torch.isfinite(torch.tensor(metrics["outer_loss"]))
 
 
+def test_v4_4_ste_muon_and_top32_context_distillation():
+    """
+    Verify v4.4 upgrades:
+      1. Quintic Newton-Schulz orthogonalizer equalizes 16:1 imbalanced singular values (< 2.2 ratio),
+         damps dead sparse ReLU² columns (< 0.15 * mean_col_norm), supports both tall and wide shapes,
+         and returns exact unit Frobenius norm (1.0).
+      2. ParadigmADataset builds `teacher_batch` sharing exact answer token counts with `query_batch`
+         even for >512-token long multi-chunk passages (up to 1600 tokens) and uneven multi-query answers.
+      3. STE-Muon trainer matches TTTInferenceEngine `B_dyn` to < 1e-6, restores all layer scalings
+         cleanly after teacher Top-32 pre-extraction, gates CD by teacher gold CE accuracy, and
+         populates finite meta-gradients on router, scratchpad keys, Meta-Reader, and write eta.
+    """
+    torch.manual_seed(404)
+
+    # 1. Newton-Schulz spectral flattening + sparse dead-column damping + tall/wide support
+    u_raw, _ = torch.linalg.qr(torch.randn(64, 12))
+    v_raw, _ = torch.linalg.qr(torch.randn(32, 12))
+    sv_imbalanced = torch.linspace(16.0, 1.0, 12)
+    g_tall = (u_raw * sv_imbalanced.unsqueeze(0)) @ v_raw.T
+    # Inject tiny dead-slot noise in two columns
+    g_tall[:, -2:] = 1e-5 * torch.randn(64, 2)
+
+    ortho_tall = newton_schulz_orthogonalize(g_tall.to(torch.bfloat16), ns_steps=5, col_rms_floor=0.15)
+    assert ortho_tall.dtype == torch.bfloat16
+    assert abs(ortho_tall.float().norm().item() - 1.0) < 1e-3
+    sv_after = torch.linalg.svdvals(ortho_tall.float())
+    sv_ratio = (sv_after[0] / sv_after[11]).item()
+    assert sv_ratio < 2.2, f"Expected 16:1 SV ratio compressed below 2.2, got {sv_ratio:.3f}"
+    # Dead noise columns must remain strongly damped relative to active columns
+    dead_col_norm = ortho_tall.float()[:, -2:].norm(dim=0).mean().item()
+    active_col_norm = ortho_tall.float()[:, :10].norm(dim=0).mean().item()
+    assert dead_col_norm < 0.25 * active_col_norm, (
+        f"Dead columns were amplified! dead={dead_col_norm:.4f} vs active={active_col_norm:.4f}"
+    )
+
+    # Verify transpose equivariance of pure NS iteration (col_rms_floor=0.0) and wide [d_out < dyn_rank] dead-slot damping
+    assert (
+        newton_schulz_orthogonalize(g_tall.T, ns_steps=5, col_rms_floor=0.0).T
+        - newton_schulz_orthogonalize(g_tall, ns_steps=5, col_rms_floor=0.0)
+    ).abs().max().item() < 1e-5
+
+    g_wide = torch.randn(24, 32)
+    g_wide[:, -2:] = 1e-5 * torch.randn(24, 2)
+    ortho_wide = newton_schulz_orthogonalize(g_wide, ns_steps=5, col_rms_floor=0.15)
+    assert ortho_wide.shape == (24, 32) and abs(ortho_wide.norm().item() - 1.0) < 1e-5
+    assert ortho_wide[:, -2:].norm(dim=0).mean().item() < 0.25 * ortho_wide[:, :30].norm(dim=0).mean().item()
+
+    # 2. Exact answer alignment in `teacher_batch` across >512-token premises and uneven multi-query answers
+    tok = _DummyTokenizer()
+    long_premise = " ".join(f"fact_word_{i}" for i in range(700))
+    ds_cd = ParadigmADataset(
+        samples=[
+            {
+                "premise": long_premise,
+                "queries": [
+                    {"question": "Who won?", "answer": "fact_word_10"},
+                    {"question": "Where was it played?", "answer": "fact_word_25 fact_word_26 fact_word_27"},
+                    {"question": "What was the score?", "answer": "fact_word_90 fact_word_91"},
+                    {"question": "When did it happen?", "answer": "fact_word_400 fact_word_401 fact_word_402 fact_word_403"},
+                ],
+                "task_name": "v4_4_cd",
+            }
+        ],
+        tokenizer=tok,
+        max_length=128,
+        support_mode="chunked_clm",
+        chunk_size=256,
+        chunk_stride=192,
+        max_chunks=8,
+    )
+    ep_cd = ds_cd[0]
+    assert ep_cd.teacher_batch is not None
+    assert ep_cd.teacher_batch["input_ids"].shape[1] > 512, "Teacher premise should retain >512-token full context"
+    for q in range(4):
+        s_valid = ep_cd.query_batch["labels"][q, 1:]
+        t_valid = ep_cd.teacher_batch["labels"][q, 1:]
+        s_ans = s_valid[s_valid != -100]
+        t_ans = t_valid[t_valid != -100]
+        assert torch.equal(s_ans, t_ans) and s_ans.numel() > 0, f"Mismatch in query {q} answer tokens!"
+
+    # 3. STE-Muon train/eval trajectory match + Top-32 Confidence-Gated CD + clean state restoration
+    torch.manual_seed(505)
+    base = _TinyCausalLM(vocab_size=64, d_model=32, num_layers=2)
+    mole = MetaMoLEModel(
+        base_model=base,
+        target_modules=["q_proj", "v_proj", "o_proj"],
+        ttt_target_modules=["v_proj", "o_proj"],
+        num_experts=3,
+        rank=4,
+        dyn_rank=24,
+        dyn_activation="relu2",
+        reader_rank=8,
+        reader_scaling=0.5,
+        alpha=0.4,
+        router_temp=0.7,
+        ttt_layer_indices="upper_half",
+    )
+    mole.expand_for_stage2_surgery(freeze_static_experts=True, scratchpad_bias_init=0.56, enable_meta_reader=True)
+
+    short_ds = ParadigmADataset(
+        samples=[
+            {
+                "premise": " ".join(f"mem_tok_{i}" for i in range(40)),
+                "queries": [
+                    {"question": "Q1?", "answer": "mem_tok_3"},
+                    {"question": "Q2?", "answer": "mem_tok_7 mem_tok_8"},
+                ],
+                "task_name": "v4_4_short",
+            }
+        ],
+        tokenizer=tok,
+        max_length=64,
+        support_mode="chunked_clm",
+        chunk_size=16,
+        chunk_stride=12,
+        max_chunks=4,
+    )
+    ep_short = short_ds[0]
+    # Clamp token IDs into vocab_size=64 for _TinyCausalLM
+    for batch_dict in (ep_short.support_batch, ep_short.query_batch, ep_short.teacher_batch):
+        batch_dict["input_ids"] = batch_dict["input_ids"] % 64
+        mask = batch_dict["labels"] != -100
+        batch_dict["labels"] = torch.where(mask, batch_dict["labels"] % 64, batch_dict["labels"])
+
+    orig_scalings = [(l.scaling, l.dyn_scaling, l.reader_enabled) for l in mole.mole_layers]
+
+    trainer = Stage2FOMAMLTrainer(
+        model=mole,
+        episodes=[ep_short],
+        inner_steps=4,
+        adaptive_inner_steps=True,
+        inner_opt="muon",
+        lambda_cd=0.5,
+        cd_temp=1.5,
+        cd_top_k=16,
+        meta_batch_size=1,
+        total_episodes=1,
+        inner_chunk_batch_size=2,
+    )
+
+    # Verify teacher extraction restores all flags cleanly
+    t_targets = trainer._extract_teacher_top_k(ep_short.teacher_batch)
+    assert len(t_targets) == 2 and t_targets[0] is not None
+    after_scalings = [(l.scaling, l.dyn_scaling, l.reader_enabled) for l in mole.mole_layers]
+    assert orig_scalings == after_scalings, "Teacher extraction failed to restore layer scalings!"
+
+    # Verify confidence gate zeroes CD when random-init 64-vocab teacher has high CE (~ln(64)=4.16 >= 2.0)
+    trainer.outer_optimizer.zero_grad()
+    metrics_high_ce = trainer.train_episode(ep_short)
+    assert metrics_high_ce["outer_cd"] == 0.0, "Confidence gate must suppress inaccurate teacher (t_ce >= 2.0)!"
+
+    # Now boost base lm_head logit on the exact gold answer tokens so teacher is confident (t_ce < 0.2)
+    gold_ids = set()
+    for q in range(2):
+        lbl = ep_short.teacher_batch["labels"][q, 1:]
+        for tid in lbl[lbl != -100].tolist():
+            gold_ids.add(int(tid))
+    with torch.no_grad():
+        base.lm_head.bias.zero_() if base.lm_head.bias is not None else None
+        # Add strong constant bias row via weight/norm alignment or wrap bias on lm_head
+    base.lm_head = nn.Linear(32, 64, bias=True)
+    with torch.no_grad():
+        nn.init.zeros_(base.lm_head.weight)
+        base.lm_head.bias.fill_(-3.0)
+        for gid in gold_ids:
+            base.lm_head.bias[gid] = 4.0
+
+    # Verify STE-Muon inner fast weights match TTTInferenceEngine Muon to < 1e-6
+    mole.reset_adapted_params()
+    phi_muon_tr = trainer._execute_inner_loop(ep_short.support_batch)
+    mole.reset_adapted_params()
+    engine = TTTInferenceEngine(
+        model=mole,
+        tokenizer=tok,
+        inner_steps=4,
+        adaptive_inner_steps=True,
+        inner_opt="muon",
+        chunk_size=16,
+        chunk_stride=12,
+        max_chunks=4,
+        inner_chunk_batch_size=2,
+    )
+    sup_mem = dict(ep_short.support_batch)
+    sup_mem["is_memory"] = torch.tensor(1.0)
+    phi_muon_in = engine._adapt_parameters(sup_mem)
+    for p_t, p_i in zip(phi_muon_tr, phi_muon_in):
+        diff = (p_t["B_dyn"].detach() - p_i["B_dyn"]).abs().max().item()
+        assert diff < 1e-6, f"STE-Muon trainer and inference engine diverged by {diff}"
+
+    # Verify confident teacher activates positive Top-K CD loss and finite meta-gradients
+    mole.reset_adapted_params()
+    trainer.outer_optimizer.zero_grad()
+    metrics_conf = trainer.train_episode(ep_short)
+    assert metrics_conf["outer_cd"] > 0.0, f"Expected active outer_cd > 0 when teacher is confident, got {metrics_conf['outer_cd']}"
+    assert torch.isfinite(torch.tensor(metrics_conf["outer_loss"]))
+    for l in mole.mole_layers:
+        assert l.B_reader.grad is not None and torch.isfinite(l.B_reader.grad).all()
+        if l.is_ttt_layer:
+            assert l.router_weight.grad is not None and torch.isfinite(l.router_weight.grad).all()
+            assert l.A_dyn.grad is not None and torch.isfinite(l.A_dyn.grad).all()
+            assert l.raw_eta_B_dyn.grad is not None and torch.isfinite(l.raw_eta_B_dyn.grad).all()
+
+
 if __name__ == "__main__":
     test_chunked_clm_shapes_overlap_and_padding()
     test_niah_benchmark_and_qa_metrics()
@@ -1041,4 +1245,5 @@ if __name__ == "__main__":
     test_v4_passage_dedup_step0_bridge_relu2_and_b_dyn_only()
     test_v4_2_floored_relu2_decoupled_reader_ttt_modules_and_step0_frobenius()
     test_v4_3_multi_query_adaptive_steps_tail_nll_and_squad_diverse()
-    print("All Paradigm A Chunked CLM + v4.3 tests passed successfully!")
+    test_v4_4_ste_muon_and_top32_context_distillation()
+    print("All Paradigm A Chunked CLM + v4.4 tests passed successfully!")

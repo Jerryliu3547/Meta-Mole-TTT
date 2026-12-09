@@ -24,6 +24,7 @@ from ..models.regularizers import (
     compute_dynamic_orthogonality_loss,
     compute_kl_trust_region_loss,
     compute_surprise_weighted_clm_loss,
+    newton_schulz_orthogonalize,
 )
 
 
@@ -288,7 +289,13 @@ class TTTInferenceEngine:
                     m_prev = m_b[t_i]
                     v_prev = v_b[t_i]
 
-                    if self.inner_opt == "adam":
+                    if self.inner_opt == "muon":
+                        m_next = beta1 * m_prev + (1.0 - beta1) * g
+                        m_hat = m_next / (1.0 - (beta1 ** (step_t + 1)))
+                        step_dir = newton_schulz_orthogonalize(m_hat, ns_steps=5, col_rms_floor=0.15)
+                        m_b[t_i] = m_next
+                        b_phi[t_i] = (b_decay * p_curr.detach() - eta * step_dir).detach().requires_grad_(True)
+                    elif self.inner_opt == "adam":
                         m_next = beta1 * m_prev + (1.0 - beta1) * g
                         v_next = beta2 * v_prev + (1.0 - beta2) * (g ** 2)
                         if step_t == 0:

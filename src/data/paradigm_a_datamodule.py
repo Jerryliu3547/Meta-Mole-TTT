@@ -29,7 +29,7 @@ MEMORY_RECALL_SYSTEM_PROMPT = (
 
 @dataclass
 class ParadigmAEpisode:
-    """A single Paradigm A episode: Premise context for TTT and query question for evaluation."""
+    """A single Paradigm A episode: Premise context for TTT, query batch, and optional full-context teacher batch."""
 
     support_batch: Dict[str, torch.Tensor]
     query_batch: Dict[str, torch.Tensor]
@@ -37,6 +37,7 @@ class ParadigmAEpisode:
     premise: str
     question: str
     answer: str
+    teacher_batch: Optional[Dict[str, torch.Tensor]] = None
 
 
 # Rich synthetic memory items for offline/unit-testing and fallback
@@ -565,8 +566,6 @@ class ParadigmADataset(Dataset):
     def __getitem__(self, idx: int) -> ParadigmAEpisode:
         item = self.samples[idx]
         premise = item["premise"]
-        question = item["question"]
-        answer = item["answer"]
         task_name = item.get("task_name", f"task_{idx}")
 
         # 1. Support batch: Chunked CLM over raw premise (default) or legacy regex pairs
@@ -580,9 +579,22 @@ class ParadigmADataset(Dataset):
             max_chunks=self.max_chunks,
         )
 
-        # 2. Query batch: 1 or Q isolated questions (WITHOUT premise in prompt) + anti-refusal system header
-        raw_queries = item.get("queries") or [{"question": question, "answer": answer}]
+        # 2. Query batch (ZERO premise in prompt) + exact-aligned Full-Context Teacher batch for Stage 2 CD
+        max_premise_tokens = max(
+            self.max_length,
+            self.chunk_size + max(0, self.max_chunks - 1) * self.chunk_stride,
+        )
+        premise_ids = self.tokenizer.encode(premise, add_special_tokens=False)[:max_premise_tokens]
+        t_sys_prefix_ids = self.tokenizer.encode(
+            f"<|im_start|>system\n{MEMORY_RECALL_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n",
+            add_special_tokens=False,
+        )
+
+        raw_queries = item.get("queries") or [{"question": item["question"], "answer": item["answer"]}]
+        question = item.get("question") or raw_queries[0]["question"]
+        answer = item.get("answer") or raw_queries[0]["answer"]
         q_rows: List[Dict[str, torch.Tensor]] = []
+        t_rows: List[Dict[str, torch.Tensor]] = []
         for q_entry in raw_queries:
             q_text = q_entry["question"]
             a_text = q_entry["answer"]
@@ -591,24 +603,45 @@ class ParadigmADataset(Dataset):
                 f"<|im_start|>system\n{MEMORY_RECALL_SYSTEM_PROMPT}<|im_end|>\n"
                 f"<|im_start|>user\n{formatted_q}<|im_end|>\n<|im_start|>assistant\n"
             )
-            q_full = q_prompt + f"{a_text}<|im_end|>"
-
             q_p_ids = self.tokenizer.encode(q_prompt, add_special_tokens=False)
-            q_f_ids = self.tokenizer.encode(q_full, add_special_tokens=False)[: self.max_length]
+            a_ids_raw = self.tokenizer.encode(f"{a_text}<|im_end|>", add_special_tokens=False)
 
+            # Share exact `a_ids` slice between student and teacher for 1-to-1 answer token alignment
+            if len(q_p_ids) >= self.max_length:
+                q_p_trunc = q_p_ids[: self.max_length]
+                a_ids: List[int] = []
+            else:
+                q_p_trunc = q_p_ids
+                a_ids = a_ids_raw[: self.max_length - len(q_p_trunc)]
+
+            q_f_ids = q_p_trunc + a_ids
             q_input_ids = torch.tensor(q_f_ids, dtype=torch.long)
             q_mask = torch.ones_like(q_input_ids)
-            q_labels = q_input_ids.clone()
-            # Mask prompt tokens so loss is strictly on target answer
-            q_labels[: min(len(q_p_ids), len(q_input_ids))] = -100
+            q_labels = torch.tensor(([-100] * len(q_p_trunc)) + a_ids, dtype=torch.long)
             q_rows.append({
                 "input_ids": q_input_ids,
                 "attention_mask": q_mask,
                 "labels": q_labels,
             })
 
+            t_post_ids = self.tokenizer.encode(
+                f"\n\nQuestion: {formatted_q}<|im_end|>\n<|im_start|>assistant\n",
+                add_special_tokens=False,
+            )
+            t_p_ids = t_sys_prefix_ids + premise_ids + t_post_ids
+            t_f_ids = t_p_ids + a_ids
+            t_input_ids = torch.tensor(t_f_ids, dtype=torch.long)
+            t_mask = torch.ones_like(t_input_ids)
+            t_labels = torch.tensor(([-100] * len(t_p_ids)) + a_ids, dtype=torch.long)
+            t_rows.append({
+                "input_ids": t_input_ids,
+                "attention_mask": t_mask,
+                "labels": t_labels,
+            })
+
         pad_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
         query_batch = pad_collate_fn(q_rows, pad_token_id=pad_id)
+        teacher_batch = pad_collate_fn(t_rows, pad_token_id=pad_id)
 
         return ParadigmAEpisode(
             support_batch=support_batch,
@@ -617,6 +650,7 @@ class ParadigmADataset(Dataset):
             premise=premise,
             question=question,
             answer=answer,
+            teacher_batch=teacher_batch,
         )
 
 

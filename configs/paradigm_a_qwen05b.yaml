@@ -44,7 +44,7 @@ stage2:
   maml_mode: "fomaml"
   write_bridge_mode: "step0_st"
   adapt_only_b_dyn: true
-  inner_opt: "adam"
+  inner_opt: "muon"
   accum_chunks: true
   surprise_weighting: true
   support_mode: "chunked_clm"
@@ -67,6 +67,9 @@ stage2:
   gamma_kl: 0.05
   gamma_ortho: 0.05
   lambda_kl: 0.05
+  lambda_cd: 0.5
+  cd_temp: 1.5
+  cd_top_k: 32
   meta_batch_size: 2
   total_episodes: 600
   max_length: 512
@@ -77,7 +80,7 @@ stage2:
 inference:
   support_mode: "chunked_clm"
   adapt_only_b_dyn: true
-  inner_opt: "adam"
+  inner_opt: "muon"
   accum_chunks: true
   surprise_weighting: true
   chunk_size: 256

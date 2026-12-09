@@ -178,7 +178,7 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
     maml_mode = s2_cfg.get("maml_mode", "fomaml")
     write_bridge_mode = s2_cfg.get("write_bridge_mode", "step0_st")
     adapt_only_b_dyn = bool(s2_cfg.get("adapt_only_b_dyn", True))
-    inner_opt = s2_cfg.get("inner_opt", "adam")
+    inner_opt = s2_cfg.get("inner_opt", "muon")
     accum_chunks = bool(s2_cfg.get("accum_chunks", True))
     surprise_weighting = bool(s2_cfg.get("surprise_weighting", True))
     chunk_size = int(s2_cfg.get("chunk_size", 256))
@@ -212,6 +212,9 @@ def run_stage2(cfg: Dict[str, Any], device: torch.device):
         gamma_kl=float(s2_cfg.get("gamma_kl", 0.1)),
         gamma_ortho=float(s2_cfg.get("gamma_ortho", 0.05)),
         lambda_kl=float(s2_cfg.get("lambda_kl", 0.1)),
+        lambda_cd=float(s2_cfg.get("lambda_cd", 0.0)),
+        cd_temp=float(s2_cfg.get("cd_temp", 1.5)),
+        cd_top_k=int(s2_cfg.get("cd_top_k", 32)),
         meta_batch_size=s2_cfg.get("meta_batch_size", 2),
         total_episodes=s2_cfg.get("total_episodes", 200),
         inner_chunk_batch_size=inner_chunk_bs,
@@ -242,7 +245,7 @@ def run_eval(cfg: Dict[str, Any], device: torch.device, compare_perk: bool = Fal
     haystack_tokens = int(inf_cfg.get("haystack_tokens", 1024))
     support_mode = inf_cfg.get("support_mode", "chunked_clm")
     adapt_only_b_dyn = bool(inf_cfg.get("adapt_only_b_dyn", True))
-    inner_opt = inf_cfg.get("inner_opt", "adam")
+    inner_opt = inf_cfg.get("inner_opt", "muon")
     accum_chunks = bool(inf_cfg.get("accum_chunks", True))
     surprise_weighting = bool(inf_cfg.get("surprise_weighting", True))
     chunk_size = int(inf_cfg.get("chunk_size", 256))
@@ -518,8 +521,20 @@ def main():
         "--inner-opt",
         type=str,
         default=None,
-        choices=["adam", "sgd"],
-        help="Override inner-loop optimizer ('adam' vs 'sgd')",
+        choices=["muon", "adam", "sgd"],
+        help="Override inner-loop optimizer ('muon', 'adam', or 'sgd')",
+    )
+    parser.add_argument(
+        "--lambda-cd",
+        type=float,
+        default=None,
+        help="Override Stage 2 Top-32 confidence-gated context distillation weight (e.g. 0.5 or 0.0)",
+    )
+    parser.add_argument(
+        "--cd-temp",
+        type=float,
+        default=None,
+        help="Override Stage 2 context distillation temperature (default 1.5)",
     )
     parser.add_argument(
         "--dyn-rank",
@@ -585,6 +600,10 @@ def main():
     if args.inner_opt is not None:
         cfg["stage2"]["inner_opt"] = args.inner_opt
         cfg["inference"]["inner_opt"] = args.inner_opt
+    if args.lambda_cd is not None:
+        cfg["stage2"]["lambda_cd"] = args.lambda_cd
+    if args.cd_temp is not None:
+        cfg["stage2"]["cd_temp"] = args.cd_temp
     if args.dyn_rank is not None:
         cfg["model"]["dyn_rank"] = args.dyn_rank
     if args.dyn_activation is not None:
