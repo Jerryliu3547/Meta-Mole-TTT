@@ -34,3 +34,7 @@ ENV/
 
 #log files
 *.log
+
+# bash file to run experiment
+*.sh
+
